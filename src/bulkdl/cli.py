@@ -10,9 +10,11 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from bulkdl.adapters import load_all_adapters
 from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
+from bulkdl.providers import detect_providers, get_provider, run_provider_setup
 from bulkdl.recipes import (
     RecipeError,
     load_all_recipes,
@@ -81,6 +83,69 @@ def init() -> None:
             title="bulkdl",
         )
     )
+
+
+@app.command()
+def setup(
+    url: str = typer.Argument(..., help="Target URL path for an AI CLI provider to research & build a downloader for."),
+    provider: str = typer.Option("agy", "--provider", "-p", help="AI CLI provider: agy (Antigravity), codex, claude, or gemini."),
+    capture: bool = typer.Option(True, "--capture/--no-capture", help="Pre-capture live DOM/network flow with Playwright before launching the AI CLI."),
+    http_capture: bool = typer.Option(False, "--http-capture", help="Use fast HTTP capture instead of browser capture."),
+    auto: bool = typer.Option(False, "--auto", help="Run provider non-interactively instead of an interactive session."),
+) -> None:
+    """Ask a local AI CLI (Antigravity / Codex / Claude / Gemini) to inspect a URL and build a reusable recipe or Python adapter."""
+    paths, _ = _workspace()
+    prov = get_provider(provider)
+    if prov is None or not prov.installed:
+        installed = [p.key for p in detect_providers() if p.installed]
+        console.print(
+            f"[bold red]Provider '{provider}' is not installed on PATH.[/bold red] "
+            f"Detected providers: {', '.join(installed) or '(none)'}"
+        )
+        raise typer.Exit(code=1)
+
+    bundle_path: Optional[Path] = None
+    if capture:
+        console.print(f"[cyan]Pre-capturing flow for[/cyan] {url}...")
+        try:
+            cap = (
+                inspect_http(url)
+                if http_capture
+                else inspect_browser(url, paths.browser_profile_dir, interactive=not auto, wait_seconds=3.0, headless=auto)
+            )
+            artifacts = save_inspection_artifacts(cap, paths.inspections_dir)
+            bundle_path = artifacts.bundle_md_path
+            console.print(f"[green]Captured flow bundle:[/green] {bundle_path}")
+        except Exception as exc:
+            console.print(f"[yellow]Pre-capture skipped ({exc}); handing URL directly to {prov.display_name}.[/yellow]")
+
+    console.rule(f"[bold cyan]Launching {prov.display_name}[/bold cyan]")
+    rc, prompt_file, _ = run_provider_setup(
+        prov,
+        url=url,
+        paths=paths,
+        inspection_bundle_path=bundle_path,
+        interactive=not auto,
+    )
+    console.print(f"[green]{prov.display_name} exited with code {rc}.[/green] Brief: {prompt_file}")
+
+
+@app.command()
+def providers() -> None:
+    """List supported local AI CLI providers and whether they are installed on PATH."""
+    table = Table(title="AI CLI Providers")
+    table.add_column("Key", style="bold cyan", no_wrap=True)
+    table.add_column("Provider", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Executable", overflow="fold")
+    for prov in detect_providers():
+        table.add_row(
+            prov.key,
+            prov.display_name,
+            "[green]installed[/green]" if prov.installed else "[dim]not found[/dim]",
+            prov.executable_path or "-",
+        )
+    console.print(table)
 
 
 @app.command()
@@ -392,14 +457,16 @@ def queue_retry(
 
 @recipe_app.command("list")
 def recipe_list() -> None:
-    """List all available site recipes."""
+    """List all available JSON recipes and custom Python adapters."""
     paths, _ = _workspace()
     recipes = load_all_recipes(paths.recipes_dir)
-    if not recipes:
-        console.print(f"[yellow]No recipes found in {paths.recipes_dir}.[/yellow]")
+    adapters = load_all_adapters(paths.adapters_dir)
+    if not recipes and not adapters:
+        console.print(f"[yellow]No recipes or adapters found in {paths.root}.[/yellow]")
         return
 
-    table = Table(title=f"Recipes ({paths.recipes_dir})")
+    table = Table(title=f"Recipes & Python Adapters ({paths.root})")
+    table.add_column("Type", no_wrap=True)
     table.add_column("Name", style="bold", no_wrap=True)
     table.add_column("Mode", no_wrap=True)
     table.add_column("Discovery", no_wrap=True)
@@ -407,8 +474,11 @@ def recipe_list() -> None:
     table.add_column("Domains", overflow="fold")
     table.add_column("Description", overflow="fold")
 
+    for name, (adp, _) in sorted(adapters.items()):
+        table.add_row("[magenta]Python[/magenta]", name, adp.mode, "custom", "custom", ", ".join(adp.domains) or "*", adp.description)
     for name, (rec, _) in sorted(recipes.items()):
         table.add_row(
+            "[green]JSON[/green]",
             name,
             rec.mode,
             rec.discovery_type,
@@ -459,6 +529,7 @@ def status() -> None:
     paths, db = _workspace()
     stats = db.summary_stats()
     recipes = load_all_recipes(paths.recipes_dir)
+    adapters = load_all_adapters(paths.adapters_dir)
 
     console.print(
         Panel.fit(
@@ -469,6 +540,7 @@ def status() -> None:
             f"[green]{stats['jobs_completed']} completed[/green], "
             f"[red]{stats['jobs_failed']} failed[/red])\n"
             f"[bold]Installed recipes:[/bold] {len(recipes)} ({', '.join(sorted(recipes)) or 'none'})\n"
+            f"[bold]Python adapters:[/bold] {len(adapters)} ({', '.join(sorted(adapters)) or 'none'})\n"
             f"[bold]State DB:[/bold] {paths.db_path}",
             title="bulkdl Status",
         )

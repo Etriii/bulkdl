@@ -19,10 +19,12 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
+from bulkdl.adapters import load_all_adapters, match_adapter_for_url
 from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
 from bulkdl.models import DownloadRecord, JobRecord, Recipe
+from bulkdl.providers import CliProvider, detect_providers, run_provider_setup
 from bulkdl.recipes import (
     RecipeError,
     load_all_recipes,
@@ -186,6 +188,7 @@ class InteractiveCLI:
         console.clear()
         stats = self.db.summary_stats()
         recipes = load_all_recipes(self.paths.recipes_dir)
+        adapters = load_all_adapters(self.paths.adapters_dir)
 
         grid = Table.grid(expand=True)
         grid.add_column(ratio=1)
@@ -195,7 +198,7 @@ class InteractiveCLI:
         grid.add_row(
             f"[bold cyan]Downloads[/bold cyan]\n[white]{stats['downloads_count']}[/white] files ({format_bytes(stats['downloads_bytes'])})",
             f"[bold cyan]Queue[/bold cyan]\n[cyan]{stats['jobs_pending']}[/cyan] pending • [green]{stats['jobs_completed']}[/green] done • [red]{stats['jobs_failed']}[/red] failed",
-            f"[bold cyan]Recipes[/bold cyan]\n[white]{len(recipes)}[/white] installed",
+            f"[bold cyan]Recipes / Adapters[/bold cyan]\n[white]{len(recipes)}[/white] JSON • [white]{len(adapters)}[/white] Python",
             f"[bold cyan]Workspace[/bold cyan]\n[dim]{self.paths.root}[/dim]",
         )
 
@@ -224,8 +227,9 @@ class InteractiveCLI:
                     Separator("── LIBRARY & HISTORY ──────────────────────────────────────"),
                     Choice(f"📜  Browse all downloads — paginated ({stats['downloads_count']} files)", value="browse_downloads"),
                     Separator("── AI FLOW & RECIPES ──────────────────────────────────────"),
-                    Choice("🧠  Inspect a site's download flow (Codex Plus / Gemini Pro)", value="inspect"),
-                    Choice("🧩  Recipes manager (view, import, paste from clipboard)", value="recipes"),
+                    Choice("🤖  Setup a URL with AI CLI (Antigravity / Codex / Claude)", value="ai_setup"),
+                    Choice("🧠  Inspect a site's download flow (capture prompt.md)", value="inspect"),
+                    Choice("🧩  Recipes & Adapters manager (view, import, clipboard)", value="recipes"),
                     Separator("── WORKSPACE & CONTROLS ───────────────────────────────────"),
                     Choice("🛠   Workspace folders, Playwright setup & maintenance", value="tools"),
                     Choice("🚪  Exit bulkdl", value="exit"),
@@ -245,6 +249,8 @@ class InteractiveCLI:
                 self.flow_add_from_file()
             elif choice == "browse_downloads":
                 self.flow_browse_downloads()
+            elif choice == "ai_setup":
+                self.flow_ai_setup()
             elif choice == "inspect":
                 self.flow_inspect_site()
             elif choice == "recipes":
@@ -264,18 +270,46 @@ class InteractiveCLI:
             url = url.strip()
 
             recipes = load_all_recipes(self.paths.recipes_dir)
-            try:
-                auto_recipe = match_recipe_for_url(url, recipes)
-                auto_label = f"Auto-detect (matched: {auto_recipe.name} [{auto_recipe.mode}])"
-            except RecipeError:
-                auto_label = "Auto-detect (no exact match yet)"
+            adapters = load_all_adapters(self.paths.adapters_dir)
+            matched_adapter = match_adapter_for_url(url, adapters)
+            if matched_adapter is not None:
+                auto_label = f"Auto-detect (matched Python adapter: {matched_adapter.name})"
+            else:
+                try:
+                    auto_recipe = match_recipe_for_url(url, recipes)
+                    auto_label = f"Auto-detect (matched recipe: {auto_recipe.name} [{auto_recipe.mode}])"
+                except RecipeError:
+                    auto_label = "Auto-detect (no dedicated recipe yet)"
 
-            recipe_choices = [Choice(auto_label, value="auto")]
+            recipe_choices = [
+                Choice("🤖 Let an AI CLI set up / program the downloader (Antigravity / Codex / Claude)", value="__ai_setup__"),
+                Separator("── EXISTING RECIPES & ADAPTERS ────────────────────────────"),
+                Choice(auto_label, value="auto"),
+            ]
+            for name, (adp, _) in sorted(adapters.items()):
+                recipe_choices.append(Choice(f"[Python] {name}  — {adp.description[:50]}", value=name))
             for name, (rec, _) in sorted(recipes.items()):
-                recipe_choices.append(Choice(f"{name}  ({rec.mode} / {rec.discovery_type})", value=name))
-            selected_recipe = _ask_select("Select site recipe:", recipe_choices)
+                recipe_choices.append(Choice(f"[Recipe] {name}  ({rec.mode} / {rec.discovery_type})", value=name))
+
+            selected_recipe = _ask_select("How should bulkdl download from this URL?", recipe_choices)
             if selected_recipe is None:
                 return
+
+            if selected_recipe == "__ai_setup__":
+                built_name = self._run_ai_provider_setup_for_url(url)
+                selected_recipe = built_name or "auto"
+                recipes = load_all_recipes(self.paths.recipes_dir)
+                adapters = load_all_adapters(self.paths.adapters_dir)
+                if selected_recipe == "auto":
+                    ma = match_adapter_for_url(url, adapters)
+                    if ma is not None:
+                        auto_label = f"Auto-detect (matched Python adapter: {ma.name})"
+                    else:
+                        try:
+                            ar = match_recipe_for_url(url, recipes)
+                            auto_label = f"Auto-detect (matched recipe: {ar.name} [{ar.mode}])"
+                        except RecipeError:
+                            pass
 
             limit_raw = _ask_text(
                 "How many NEW resources to download? (already-downloaded are skipped; blank = all):",
@@ -850,6 +884,147 @@ class InteractiveCLI:
             _pause()
 
     # ------------------------------------------------------------------
+    # 5a. AI CLI Provider Setup (Antigravity / Codex / Claude / Gemini)
+    # ------------------------------------------------------------------
+    def flow_ai_setup(self) -> None:
+        self.render_header("AI CLI Downloader Setup")
+        url = _ask_text("Enter the URL path you want an AI CLI to build a downloader for:", validate=_validate_url)
+        if not url:
+            return
+        url = url.strip()
+        built_name = self._run_ai_provider_setup_for_url(url)
+        if _ask_confirm("Add this URL to your queue now?", default=True):
+            limit_raw = _ask_text("How many NEW items to download? (blank = all):", default="15", validate=_validate_optional_pos_int)
+            limit_count = _parse_optional_int(limit_raw or "")
+            default_out = str((self.paths.downloads_dir / url_to_slug(url)).resolve())
+            out_raw = _ask_text("Output folder:", default=default_out)
+            out_dir = str(Path((out_raw or default_out).strip()).expanduser().resolve())
+            job, _ = self.db.add_job(url=url, output_dir=out_dir, limit_count=limit_count, recipe_name=built_name)
+            self.flow_job_control_panel(job.id)
+
+    def _run_ai_provider_setup_for_url(self, url: str) -> Optional[str]:
+        providers = detect_providers()
+        provider_choices = []
+        for prov in providers:
+            badge = "✓ installed" if prov.installed else "✗ not found on PATH"
+            provider_choices.append(
+                Choice(
+                    f"{prov.display_name:<28} [{badge}]",
+                    value=prov.key,
+                    disabled=None if prov.installed else "Not found on PATH",
+                )
+            )
+        provider_choices.append(Separator("───────────────────────────────────────────────────────────"))
+        provider_choices.append(Choice("📋 Manual mode (capture flow & copy prompt.md to clipboard)", value="__manual__"))
+        provider_choices.append(Choice("←  Cancel", value="__cancel__"))
+
+        picked = _ask_select("Which AI CLI provider should research & build the downloader?", provider_choices)
+        if picked in (None, "__cancel__"):
+            return None
+
+        if picked == "__manual__":
+            capture = inspect_browser(url, self.paths.browser_profile_dir, interactive=True, wait_seconds=3.0, headless=False)
+            artifacts = save_inspection_artifacts(capture, self.paths.inspections_dir)
+            _copy_to_clipboard(artifacts.prompt_md_path.read_text(encoding="utf-8"))
+            console.print(f"  [green]Saved and copied prompt to clipboard:[/green] {artifacts.prompt_md_path}")
+            _pause()
+            return None
+
+        provider: Optional[CliProvider] = next((p for p in providers if p.key == picked), None)
+        if provider is None:
+            return None
+
+        capture_mode = _ask_select(
+            "Pre-capture the live page flow before launching the AI CLI?",
+            [
+                Choice("🌐 Yes — open browser once to capture real DOM/network/clicks first (Recommended)", value="browser"),
+                Choice("⚡ Yes — quick HTTP capture", value="http"),
+                Choice("⏭  Skip capture — let the AI CLI inspect/open the site itself", value="skip"),
+            ],
+        )
+        if capture_mode is None:
+            return None
+
+        bundle_path: Optional[Path] = None
+        if capture_mode == "browser":
+            try:
+                capture = inspect_browser(url, self.paths.browser_profile_dir, interactive=True, wait_seconds=3.0, headless=False)
+                artifacts = save_inspection_artifacts(capture, self.paths.inspections_dir)
+                bundle_path = artifacts.bundle_md_path
+                console.print(f"  [green]Captured flow bundle:[/green] {bundle_path}")
+            except Exception as exc:
+                console.print(f"  [yellow]Browser pre-capture skipped due to error:[/yellow] {exc}")
+        elif capture_mode == "http":
+            try:
+                capture = inspect_http(url)
+                artifacts = save_inspection_artifacts(capture, self.paths.inspections_dir)
+                bundle_path = artifacts.bundle_md_path
+                console.print(f"  [green]Captured HTTP bundle:[/green] {bundle_path}")
+            except Exception as exc:
+                console.print(f"  [yellow]HTTP pre-capture skipped due to error:[/yellow] {exc}")
+
+        run_mode = _ask_select(
+            f"How should {provider.display_name} run?",
+            [
+                Choice("💬 Interactive session (recommended — watch, guide, or approve browser/code steps)", value="interactive"),
+                Choice("⚡ Automated single-shot run (non-interactive print/exec mode)", value="auto"),
+            ],
+        )
+        if run_mode is None:
+            return None
+
+        before_recipes = set(load_all_recipes(self.paths.recipes_dir).keys())
+        before_adapters = set(load_all_adapters(self.paths.adapters_dir).keys())
+        slug = url_to_slug(url, max_len=36)
+
+        console.print()
+        console.rule(f"[bold cyan]Launching {provider.display_name}[/bold cyan]")
+        console.print(f"  [dim]Target URL: {url}[/dim]")
+        console.print(f"  [dim]Workspace:  {self.paths.root}[/dim]\n")
+
+        try:
+            rc, prompt_file, cmd = run_provider_setup(
+                provider,
+                url=url,
+                paths=self.paths,
+                inspection_bundle_path=bundle_path,
+                suggested_name=slug,
+                interactive=(run_mode == "interactive"),
+            )
+            console.print()
+            console.print(
+                Panel.fit(
+                    f"[bold]{provider.display_name} finished[/bold] (exit code {rc})\n"
+                    f"Setup brief saved at: {prompt_file}\n"
+                    f"Command: {' '.join(cmd)}",
+                    border_style="green" if rc == 0 else "yellow",
+                )
+            )
+        except Exception as exc:
+            console.print(f"\n  [bold red]Failed to run {provider.display_name}:[/bold red] {exc}")
+            _pause()
+            return None
+
+        after_recipes = load_all_recipes(self.paths.recipes_dir)
+        after_adapters = load_all_adapters(self.paths.adapters_dir)
+        new_adapters = sorted(set(after_adapters.keys()) - before_adapters)
+        new_recipes = sorted(set(after_recipes.keys()) - before_recipes)
+
+        chosen_name: Optional[str] = None
+        if new_adapters:
+            chosen_name = new_adapters[0]
+            console.print(f"  [bold green]Detected new Python adapter:[/bold green] {chosen_name}")
+        elif new_recipes:
+            chosen_name = new_recipes[0]
+            console.print(f"  [bold green]Detected new JSON recipe:[/bold green] {chosen_name}")
+        elif slug in after_adapters or slug in after_recipes:
+            chosen_name = slug
+            console.print(f"  [bold green]Detected updated downloader:[/bold green] {chosen_name}")
+
+        _pause()
+        return chosen_name
+
+    # ------------------------------------------------------------------
     # 5. AI Flow Inspector (Zero-API-Cost for Codex Plus / Gemini Pro)
     # ------------------------------------------------------------------
     def flow_inspect_site(self) -> None:
@@ -939,35 +1114,43 @@ class InteractiveCLI:
     # ------------------------------------------------------------------
     def flow_recipes_manager(self) -> None:
         while True:
-            self.render_header("Recipes Manager")
+            self.render_header("Recipes & Python Adapters Manager")
             recipes = load_all_recipes(self.paths.recipes_dir)
+            adapters = load_all_adapters(self.paths.adapters_dir)
 
             table = Table(box=box.SIMPLE_HEAVY, expand=True)
+            table.add_column("Type", no_wrap=True)
             table.add_column("Name", style="bold cyan", no_wrap=True)
             table.add_column("Mode", no_wrap=True)
             table.add_column("Discovery", no_wrap=True)
             table.add_column("Download", no_wrap=True)
             table.add_column("Domains", overflow="fold")
             table.add_column("Description", overflow="fold")
+            for name, (adp, _) in sorted(adapters.items()):
+                table.add_row("[magenta]Python[/magenta]", name, adp.mode, "custom", "custom", ", ".join(adp.domains) or "*", adp.description)
             for name, (rec, _) in sorted(recipes.items()):
-                table.add_row(name, rec.mode, rec.discovery_type, rec.download.method, ", ".join(rec.domains) or "*", rec.description)
+                table.add_row("[green]JSON[/green]", name, rec.mode, rec.discovery_type, rec.download.method, ", ".join(rec.domains) or "*", rec.description)
             console.print(table)
             console.print()
 
             action = _ask_select(
-                "Recipe controls:",
+                "Recipe & Adapter controls:",
                 [
+                    Choice("🤖 Build a new recipe/adapter with AI CLI (Antigravity / Codex / Claude)", value="ai_setup"),
                     Choice("📋 Import AI-generated recipe JSON from clipboard", value="import_clip"),
                     Choice("📂 Import recipe from a .json file", value="import_file"),
-                    Choice("👀 View a recipe's JSON configuration", value="view"),
-                    Choice("🧪 Test which recipe matches a URL", value="test_match"),
+                    Choice("👀 View a recipe or adapter source file", value="view"),
+                    Choice("🧪 Test which recipe/adapter matches a URL", value="test_match"),
                     Choice("📁 Open recipes/ folder in File Explorer", value="open_dir"),
+                    Choice("📁 Open adapters/ folder in File Explorer", value="open_adapters"),
                     Choice("←  Back to Main Dashboard", value="back"),
                 ],
             )
 
             if action in (None, "back"):
                 return
+            elif action == "ai_setup":
+                self.flow_ai_setup()
             elif action == "import_clip":
                 self._import_recipe_from_clipboard()
             elif action == "import_file":
@@ -981,25 +1164,34 @@ class InteractiveCLI:
                         console.print(f"  [red]Invalid recipe:[/red] {exc}")
                     _pause()
             elif action == "view":
-                if not recipes:
+                all_items = [(f"[Python] {n}", p, "python") for n, (_, p) in sorted(adapters.items())] + [
+                    (f"[JSON]   {n}", p, "json") for n, (_, p) in sorted(recipes.items())
+                ]
+                if not all_items:
                     continue
-                picked = _ask_select("Select recipe to view:", [Choice(n, value=n) for n in sorted(recipes)] + [Choice("← Cancel", value="cancel")])
+                picked = _ask_select(
+                    "Select file to view:",
+                    [Choice(label, value=str(i)) for i, (label, _, _) in enumerate(all_items)] + [Choice("← Cancel", value="cancel")],
+                )
                 if picked and picked != "cancel":
-                    _, path = recipes[picked]
+                    _, path, lexer = all_items[int(picked)]
                     console.print()
-                    console.print(Syntax(path.read_text(encoding="utf-8"), "json", theme="monokai", line_numbers=True))
+                    console.print(Syntax(path.read_text(encoding="utf-8"), lexer, theme="monokai", line_numbers=True))
                     _pause()
             elif action == "test_match":
-                test_url = _ask_text("Enter URL to test recipe matching:", validate=_validate_url)
+                test_url = _ask_text("Enter URL to test matching:", validate=_validate_url)
                 if test_url:
                     try:
-                        matched = match_recipe_for_url(test_url.strip(), recipes)
-                        console.print(f"  [green]Matched recipe:[/green] [bold]{matched.name}[/bold] (mode={matched.mode}, discovery={matched.discovery_type})")
+                        kind, matched = self.runner.resolve_handler(test_url.strip())
+                        console.print(f"  [green]Matched ({kind}):[/green] [bold]{matched.name}[/bold]")
                     except RecipeError as exc:
                         console.print(f"  [yellow]{exc}[/yellow]")
                     _pause()
             elif action == "open_dir":
                 _open_in_os(self.paths.recipes_dir)
+                _pause()
+            elif action == "open_adapters":
+                _open_in_os(self.paths.adapters_dir)
                 _pause()
 
     def _import_recipe_from_clipboard(self) -> None:

@@ -14,6 +14,7 @@ class WorkspacePaths:
     state_dir: Path
     db_path: Path
     recipes_dir: Path
+    adapters_dir: Path
     downloads_dir: Path
     inspections_dir: Path
     browser_profile_dir: Path
@@ -21,6 +22,7 @@ class WorkspacePaths:
     def ensure_dirs(self, seed_recipes: bool = True) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.recipes_dir.mkdir(parents=True, exist_ok=True)
+        self.adapters_dir.mkdir(parents=True, exist_ok=True)
         self.downloads_dir.mkdir(parents=True, exist_ok=True)
         self.inspections_dir.mkdir(parents=True, exist_ok=True)
         self.browser_profile_dir.mkdir(parents=True, exist_ok=True)
@@ -78,6 +80,7 @@ def get_workspace_paths(root: Path | None = None) -> WorkspacePaths:
         state_dir=state_dir,
         db_path=state_dir / "state.db",
         recipes_dir=base / "recipes",
+        adapters_dir=base / "adapters",
         downloads_dir=base / "downloads",
         inspections_dir=base / "inspections",
         browser_profile_dir=state_dir / "browser-profile",
