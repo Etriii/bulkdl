@@ -43,9 +43,9 @@ Then run `bulkdl` from any terminal to open the interactive dashboard, or `bulkd
 ---
 
 ## Where Downloads & Workspace Files Go
-- **Default workspace:**
-  - Inside a folder containing `.bulkdl/` or `recipes/`: that folder
-  - Anywhere else on your machine: `~/bulkdl-workspace/` (or `BULKDL_HOME` if set)
+- **Single global workspace:**
+  - `bulkdl` always uses `~/bulkdl-workspace/` from **any folder** on your machine, so your recipes, Python adapters, queue, settings, and download history stay consistent everywhere.
+  - Optional override: set the `BULKDL_HOME` environment variable if you intentionally want a separate workspace.
 - **Workspace layout:**
   - `.bulkdl/` — SQLite deduplication & queue database (`state.db`), `settings.json`, and browser profile
   - `recipes/` — JSON site recipes

@@ -16,6 +16,7 @@ def test_cli_commands_end_to_end(tmp_path: Path, monkeypatch) -> None:
     for p in repo_recipes.glob("*.json"):
         (tmp_path / "recipes" / p.name).write_text(p.read_text(encoding="utf-8"), encoding="utf-8")
 
+    monkeypatch.setenv("BULKDL_HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("COLUMNS", "160")
 
@@ -58,4 +59,17 @@ def test_global_workspace_auto_seeds_recipes_and_tui_init(tmp_path: Path, monkey
     assert (isolated_home / "recipes" / "pixabay-sound-effects.json").exists()
     assert (isolated_home / "recipes" / "generic-media.json").exists()
     assert cli.db.summary_stats()["downloads_count"] == 0
+
+
+def test_workspace_stays_global_even_inside_folder_with_recipes_or_dot_bulkdl(tmp_path: Path, monkeypatch) -> None:
+    from bulkdl.config import resolve_workspace_root
+
+    local_folder = tmp_path / "some-other-project"
+    (local_folder / ".bulkdl").mkdir(parents=True)
+    (local_folder / "recipes").mkdir(parents=True)
+
+    monkeypatch.delenv("BULKDL_HOME", raising=False)
+    monkeypatch.chdir(local_folder)
+
+    assert resolve_workspace_root() == (Path.home() / "bulkdl-workspace").resolve()
 

@@ -53,10 +53,10 @@ def resolve_workspace_root(explicit_root: Path | None = None) -> Path:
     """Resolve the active workspace directory.
 
     Priority:
-    1. Explicit root argument (used by tests or CLI option)
-    2. BULKDL_HOME environment variable
-    3. Current working directory if it already looks like a bulkdl workspace (.bulkdl/ or recipes/)
-    4. User-global default directory (~/.bulkdl-workspace) so `bulkdl` works from any terminal directory
+    1. Explicit root argument (used by tests or programmatic callers)
+    2. BULKDL_HOME environment variable (optional explicit override)
+    3. Single user-global directory (~/bulkdl-workspace) so `bulkdl` always uses the same
+       setup, recipes, adapters, queue, and history from any terminal directory.
     """
     if explicit_root is not None:
         return explicit_root.resolve()
@@ -64,10 +64,6 @@ def resolve_workspace_root(explicit_root: Path | None = None) -> Path:
     env_home = os.environ.get("BULKDL_HOME")
     if env_home:
         return Path(env_home).expanduser().resolve()
-
-    cwd = Path.cwd().resolve()
-    if (cwd / ".bulkdl").exists() or (cwd / "recipes").exists():
-        return cwd
 
     return (Path.home() / "bulkdl-workspace").resolve()
 
