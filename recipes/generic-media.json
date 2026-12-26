@@ -1,0 +1,36 @@
+{
+  "name": "generic-media",
+  "description": "Fallback HTTP recipe that downloads direct media links (audio, video, archives, PDFs, images) from standard HTML pages.",
+  "version": 1,
+  "domains": [],
+  "url_patterns": [],
+  "mode": "http",
+  "discovery_type": "css",
+  "css": {
+    "item_selector": "a[href]",
+    "title_selector": null,
+    "download_selector": null,
+    "download_attr": "href",
+    "extension_fallback": "bin",
+    "url_filter_regex": "\\.(mp3|wav|ogg|flac|m4a|aac|mp4|webm|zip|pdf|png|jpe?g|webp)(\\?|$)"
+  },
+  "pagination": {
+    "strategy": "next_selector",
+    "next_selector": "a[rel='next'], a.next, a[aria-label*='Next' i]",
+    "max_pages": 10
+  },
+  "download": {
+    "method": "direct",
+    "referer_from_page": true,
+    "timeout_seconds": 60.0,
+    "min_bytes": 128
+  },
+  "rate_limit": {
+    "min_delay_seconds": 0.3,
+    "max_delay_seconds": 0.8,
+    "concurrency": 2,
+    "max_retries": 2
+  },
+  "filename_template": "{title}_{id}.{ext}",
+  "notes": "Fallback recipe for plain HTML directories and pages with direct downloadable links."
+}

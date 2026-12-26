@@ -1,0 +1,52 @@
+{
+  "name": "pixabay-sound-effects",
+  "description": "Playwright browser recipe for Pixabay Sound Effects search/category pages using persistent session and polite click-to-download.",
+  "version": 1,
+  "domains": [
+    "pixabay.com"
+  ],
+  "url_patterns": [
+    "pixabay\\.com/sound-effects/"
+  ],
+  "mode": "browser",
+  "discovery_type": "css",
+  "css": {
+    "item_selector": "div[class*='audioRow'], div[class*='row--']:has(a[href*='/sound-effects/'])",
+    "id_selector": "a[href*='/sound-effects/']",
+    "id_attr": "href",
+    "id_regex": "-(\\d+)/?$",
+    "title_selector": "a[class*='title'], a[href*='/sound-effects/']",
+    "detail_url_selector": "a[href*='/sound-effects/']",
+    "detail_url_attr": "href",
+    "extension_fallback": "mp3"
+  },
+  "pagination": {
+    "strategy": "query_param",
+    "param_name": "pagi",
+    "start_page": 1,
+    "page_step": 1,
+    "max_pages": 20
+  },
+  "download": {
+    "method": "browser_click",
+    "click_selector": "button:has-text('Download'), a:has-text('Download'), button[aria-label*='Download' i]",
+    "referer_from_page": true,
+    "timeout_seconds": 45.0,
+    "min_bytes": 512
+  },
+  "rate_limit": {
+    "min_delay_seconds": 1.8,
+    "max_delay_seconds": 3.5,
+    "concurrency": 1,
+    "max_retries": 1
+  },
+  "browser": {
+    "headless": false,
+    "wait_until": "domcontentloaded",
+    "wait_for_selector": "a[href*='/sound-effects/']",
+    "wait_after_load_ms": 2500,
+    "pause_on_human_check": true
+  },
+  "filename_template": "pixabay_{id}_{title}.{ext}",
+  "notes": "Runs in a visible persistent browser so you can sign in once or pass any human verification naturally. If Pixabay updates its DOM classes, run `bulkdl inspect \"https://pixabay.com/sound-effects/search/ai/\"` and paste `prompt.md` into Codex Plus or Gemini Pro to refresh selectors."
+}

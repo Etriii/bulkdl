@@ -1,0 +1,45 @@
+{
+  "name": "wikimedia-commons-api",
+  "description": "Fast JSON API recipe for Wikimedia Commons search queries (e.g., https://commons.wikimedia.org/wiki/Special:Search/ai).",
+  "version": 1,
+  "domains": [
+    "commons.wikimedia.org"
+  ],
+  "url_patterns": [
+    "commons\\.wikimedia\\.org/wiki/Special:Search/"
+  ],
+  "mode": "http",
+  "discovery_type": "json_api",
+  "json_api": {
+    "url_regex": "Special:Search/(?P<term>[^?#]+)",
+    "endpoint_template": "https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch={term}&gsrlimit=20&prop=imageinfo&iiprop=url&format=json",
+    "items_path": "query.pages",
+    "id_field": "pageid",
+    "title_field": "title",
+    "download_url_field": "imageinfo.0.url",
+    "extension_fallback": "bin",
+    "next_cursor_path": "continue.gsroffset",
+    "cursor_param": "gsroffset"
+  },
+  "pagination": {
+    "strategy": "none",
+    "max_pages": 10
+  },
+  "download": {
+    "method": "direct",
+    "referer_from_page": false,
+    "timeout_seconds": 60.0,
+    "min_bytes": 128
+  },
+  "rate_limit": {
+    "min_delay_seconds": 0.4,
+    "max_delay_seconds": 0.9,
+    "concurrency": 2,
+    "max_retries": 2
+  },
+  "headers": {
+    "User-Agent": "bulkdl/0.1 (local personal media archiver)"
+  },
+  "filename_template": "commons_{id}_{title}.{ext}",
+  "notes": "Example zero-browser JSON API recipe demonstrating cursor pagination and fast HTTP streaming."
+}
