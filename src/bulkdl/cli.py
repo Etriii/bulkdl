@@ -30,6 +30,12 @@ from bulkdl.recipes import (
 )
 from bulkdl.runner import JobRunner
 from bulkdl.settings import UserSettings, load_settings, resolve_downloads_root, save_settings
+from bulkdl.uninstall import (
+    UninstallMode,
+    UninstallPlan,
+    build_uninstall_plan,
+    execute_uninstall,
+)
 from bulkdl.utils import format_bytes, url_to_slug
 
 console = Console()
@@ -922,6 +928,156 @@ def init() -> None:
             title="bulkdl",
         )
     )
+
+
+def _format_uninstall_plan_lines(plan: UninstallPlan) -> str:
+    mode_labels = {
+        "keep-files": "Keep all files (uninstall bulkdl package only)",
+        "delete-app-data": "Delete workspace data only (keep downloaded files)",
+        "delete-all": "Delete ALL workspace data and downloaded files",
+    }
+    lines = [
+        f"[bold]Mode:[/bold]      {mode_labels[plan.mode]}",
+        f"[bold]Workspace:[/bold] {plan.workspace_root}",
+        f"[bold]Downloads:[/bold] {plan.downloads_count} tracked file(s) ({format_bytes(plan.downloads_bytes)})",
+        "",
+        "[bold red]Will DELETE:[/bold red]",
+        "  • bulkdl Python package & CLI command",
+    ]
+    for d in plan.dirs_to_delete:
+        lines.append(f"  • {d}")
+    if plan.extra_downloaded_files_to_delete:
+        lines.append(f"  • {len(plan.extra_downloaded_files_to_delete)} tracked downloaded file(s) outside workspace/downloads")
+    if plan.remove_workspace_root_if_empty and plan.workspace_root.exists():
+        lines.append(f"  • {plan.workspace_root} (if empty after cleanup)")
+
+    lines.append("")
+    lines.append("[bold green]Will KEEP:[/bold green]")
+    if plan.dirs_kept:
+        for d in plan.dirs_kept:
+            lines.append(f"  • {d}")
+    else:
+        lines.append("  • (no workspace folders kept)")
+    if plan.editable_source_dir:
+        lines.append(f"  • Local source repo (editable install): {plan.editable_source_dir}")
+    return "\n".join(lines)
+
+
+def _prompt_uninstall_mode_cli() -> Optional[UninstallMode]:
+    try:
+        import questionary
+
+        picked = questionary.select(
+            "How would you like to uninstall bulkdl?",
+            choices=[
+                questionary.Choice("Keep all files (uninstall bulkdl package only)", value="keep-files"),
+                questionary.Choice("Delete workspace data only (keep downloaded files)", value="delete-app-data"),
+                questionary.Choice("Delete everything (workspace data + downloaded files)", value="delete-all"),
+                questionary.Choice("Cancel", value="cancel"),
+            ],
+        ).ask()
+        if picked in (None, "cancel"):
+            return None
+        return picked
+    except Exception:
+        console.print("Choose an uninstall option:")
+        console.print("  [1] Keep all files (uninstall bulkdl package only)")
+        console.print("  [2] Delete workspace data only (keep downloaded files)")
+        console.print("  [3] Delete everything (workspace data + downloaded files)")
+        console.print("  [4] Cancel")
+        choice = typer.prompt("Enter 1, 2, 3, or 4", default="1").strip()
+        mapping: dict[str, Optional[UninstallMode]] = {
+            "1": "keep-files",
+            "2": "delete-app-data",
+            "3": "delete-all",
+            "4": None,
+        }
+        return mapping.get(choice)
+
+
+@app.command(rich_help_panel=PANEL_SETTINGS)
+def uninstall(
+    keep_files: bool = typer.Option(
+        False,
+        "--keep-files",
+        help="Uninstall bulkdl package only; keep all workspace data and downloaded files.",
+    ),
+    delete_app_data: bool = typer.Option(
+        False,
+        "--delete-app-data",
+        help="Uninstall bulkdl and delete workspace data (.bulkdl, recipes, adapters, inspections), keeping downloaded files.",
+    ),
+    delete_all: bool = typer.Option(
+        False,
+        "--delete-all",
+        help="Uninstall bulkdl and delete ALL workspace data AND downloaded files.",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview what would be deleted or kept without making changes."),
+) -> None:
+    """Uninstall bulkdl with the choice to keep all files, keep downloads only, or delete everything."""
+    selected_flags = sum(1 for flag in (keep_files, delete_app_data, delete_all) if flag)
+    if selected_flags > 1:
+        console.print("[bold red]Choose only one of --keep-files, --delete-app-data, or --delete-all.[/bold red]")
+        raise typer.Exit(code=1)
+
+    mode: Optional[UninstallMode]
+    if delete_all:
+        mode = "delete-all"
+    elif delete_app_data:
+        mode = "delete-app-data"
+    elif keep_files:
+        mode = "keep-files"
+    elif yes or not sys.stdin.isatty():
+        mode = "keep-files"
+    else:
+        mode = _prompt_uninstall_mode_cli()
+        if mode is None:
+            console.print("[yellow]Uninstall cancelled.[/yellow]")
+            return
+
+    paths = get_workspace_paths()
+    plan = build_uninstall_plan(paths, mode=mode)
+    console.print(Panel.fit(_format_uninstall_plan_lines(plan), title="Uninstall Plan", border_style="yellow"))
+
+    if dry_run:
+        console.print("[cyan]Dry run — no files were deleted and bulkdl was not uninstalled.[/cyan]")
+        return
+
+    if not yes:
+        confirm_msg = (
+            "Permanently delete ALL workspace data & downloaded files and uninstall bulkdl?"
+            if mode == "delete-all"
+            else "Proceed with uninstalling bulkdl?"
+        )
+        if not typer.confirm(confirm_msg, default=False):
+            console.print("[yellow]Uninstall cancelled.[/yellow]")
+            return
+
+    result = execute_uninstall(plan, dry_run=False, uninstall_package=True)
+
+    summary_lines = [
+        f"[bold]Package:[/bold] {result.package_message}",
+        f"[bold]Deleted:[/bold] {len(result.deleted_paths)} path(s)",
+        f"[bold]Kept:[/bold]    {len(result.kept_paths)} folder(s)",
+    ]
+    if result.kept_paths:
+        for kept in result.kept_paths:
+            summary_lines.append(f"  • Kept: {kept}")
+    if plan.editable_source_dir:
+        summary_lines.append(f"  • Preserved source repo: {plan.editable_source_dir}")
+    for warn in result.warnings:
+        summary_lines.append(f"[yellow]Warning:[/yellow] {warn}")
+
+    console.print(
+        Panel.fit(
+            "\n".join(summary_lines),
+            title="Uninstall Complete" if result.package_uninstalled else "Uninstall Finished With Warnings",
+            border_style="green" if result.package_uninstalled else "yellow",
+        )
+    )
+    if not result.package_uninstalled:
+        raise typer.Exit(code=1)
 
 
 def main() -> None:

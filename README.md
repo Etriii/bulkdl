@@ -2,15 +2,106 @@
 
 Install once on your machine, then type `bulkdl` from **any terminal** to launch the interactive CLI dashboard — or run categorized subcommands for scripting.
 
-## Where Downloads Go
-- By default:
-  - Inside a workspace folder (containing `.bulkdl/` or `recipes/`): `<workspace>/downloads/<url-slug>/`
-  - From anywhere else on your machine: `~/bulkdl-workspace/downloads/<url-slug>/`
-- Set your own permanent download folder once:
+---
+
+## Installation
+
+### Prerequisites
+- **Python 3.11+** (ensure `python` and `pip` are on your `PATH`)
+- **Git** (for installing directly from GitHub)
+
+### Option A: Install directly from GitHub (recommended)
+```powershell
+pip install git+https://github.com/Etriii/bulkdl.git
+python -m playwright install chromium
+```
+
+### Option B: Clone & install in editable (dev) mode
+```powershell
+git clone https://github.com/Etriii/bulkdl.git
+cd bulkdl
+pip install -e .
+python -m playwright install chromium
+```
+
+### Verify Installation
+```powershell
+bulkdl doctor
+```
+Then run `bulkdl` from any terminal to open the interactive dashboard, or `bulkdl --help` for all commands.
+
+### Updating to the Latest Version
+- If installed directly from GitHub:
+  ```powershell
+  pip install --upgrade --force-reinstall --no-deps git+https://github.com/Etriii/bulkdl.git
+  ```
+- If installed in editable mode from a local clone:
+  ```powershell
+  git pull
+  ```
+
+---
+
+## Where Downloads & Workspace Files Go
+- **Default workspace:**
+  - Inside a folder containing `.bulkdl/` or `recipes/`: that folder
+  - Anywhere else on your machine: `~/bulkdl-workspace/` (or `BULKDL_HOME` if set)
+- **Workspace layout:**
+  - `.bulkdl/` — SQLite deduplication & queue database (`state.db`), `settings.json`, and browser profile
+  - `recipes/` — JSON site recipes
+  - `adapters/` — custom Python/Playwright adapters
+  - `inspections/` — captured flow bundles & AI prompts
+  - `downloads/` — default download destination (`<workspace>/downloads/<url-slug>/`)
+- **Set your own permanent download folder once:**
   ```powershell
   bulkdl config set --download-dir "D:\Downloads\bulkdl"
   ```
 - Or override per URL with `--out <folder>` (or when prompted inside `bulkdl`).
+
+---
+
+## Uninstallation
+
+`bulkdl` includes a built-in uninstaller in **both the CLI and the interactive TUI** with explicit choices to **keep all files**, **keep downloaded files only**, or **delete everything**.
+
+### Interactive CLI prompt (lets you choose keep vs. delete)
+```powershell
+bulkdl uninstall
+```
+
+### Direct CLI flags
+```powershell
+# 1. Uninstall bulkdl only — KEEP all downloaded files, recipes, adapters & history
+bulkdl uninstall --keep-files
+
+# 2. Uninstall bulkdl & delete workspace data (.bulkdl, recipes, adapters, inspections) — KEEP downloaded files
+bulkdl uninstall --delete-app-data
+
+# 3. Uninstall bulkdl & DELETE ALL workspace data AND downloaded files
+bulkdl uninstall --delete-all
+
+# Preview what would be deleted or kept without making any changes
+bulkdl uninstall --delete-all --dry-run
+
+# Skip confirmation prompt (for scripts)
+bulkdl uninstall --keep-files --yes
+```
+
+### From the Interactive TUI
+Run `bulkdl` → **Workspace folders, Playwright setup, maintenance & uninstall** → **Uninstall bulkdl (keep files or delete all data)**.
+
+> **Safety notes:**
+> - If you installed in editable mode (`pip install -e .`), your local Git source repository is **never** deleted automatically; `bulkdl uninstall` prints its path in case you want to remove it manually.
+> - Shared OS folders (such as your home directory or `~/Downloads`) are never wiped; in `--delete-all` mode, only `bulkdl`'s workspace folders and individually tracked downloaded files are removed.
+
+### Manual fallback
+```powershell
+# Uninstall package only (keeps all files)
+pip uninstall bulkdl
+
+# Optionally remove the default workspace folder afterward
+Remove-Item -Recurse -Force "$HOME\bulkdl-workspace"
+```
 
 ---
 
@@ -53,3 +144,4 @@ Install once on your machine, then type `bulkdl` from **any terminal** to launch
 | `bulkdl data import <file.zip> [--overwrite]` | Import a portable setup ZIP into your workspace |
 | `bulkdl doctor` | Check Python, Playwright Chromium, SQLite DB, recipes, adapters & AI CLIs |
 | `bulkdl init` | Initialize workspace directories |
+| `bulkdl uninstall [--keep-files \| --delete-app-data \| --delete-all] [--dry-run] [--yes]` | Uninstall `bulkdl` with options to keep or delete workspace data & downloaded files |

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 import os
@@ -35,6 +36,7 @@ from bulkdl.recipes import (
 )
 from bulkdl.runner import JobRunner
 from bulkdl.settings import UserSettings, load_settings, resolve_downloads_root, save_settings
+from bulkdl.uninstall import UninstallMode, build_uninstall_plan, execute_uninstall
 from bulkdl.utils import format_bytes, url_to_slug
 
 console = Console()
@@ -238,7 +240,7 @@ class InteractiveCLI:
                     Separator("── SETUP DATA, SETTINGS & CONTROLS ────────────────────────"),
                     Choice("📦  Export / Import setup data (recipes, adapters, queue, settings)", value="portability"),
                     Choice("⚙   Settings (default download folder, limit, AI provider)", value="settings"),
-                    Choice("🛠   Workspace folders, Playwright setup & maintenance", value="tools"),
+                    Choice("🛠   Workspace folders, Playwright setup, maintenance & uninstall", value="tools"),
                     Choice("🚪  Exit bulkdl", value="exit"),
                 ],
             )
@@ -269,7 +271,8 @@ class InteractiveCLI:
             elif choice == "settings":
                 self.flow_settings()
             elif choice == "tools":
-                self.flow_tools_menu()
+                if self.flow_tools_menu():
+                    return
 
     # ------------------------------------------------------------------
     # 1. Add New URL + Immediate Action Picker
@@ -1411,7 +1414,7 @@ class InteractiveCLI:
     # ------------------------------------------------------------------
     # 8. Workspace, Folders & Maintenance Controls
     # ------------------------------------------------------------------
-    def flow_tools_menu(self) -> None:
+    def flow_tools_menu(self) -> bool:
         while True:
             self.render_header("Workspace & Controls")
             settings = load_settings(self.paths.state_dir)
@@ -1431,11 +1434,13 @@ class InteractiveCLI:
                     Separator("── DIAGNOSTICS & BROWSER ENGINE ───────────────────────────"),
                     Choice("🩺 Run System Doctor (Python, Playwright, DB, Recipes, AI CLIs)", value="doctor"),
                     Choice("🌐 Install / update Playwright Chromium browser", value="install_playwright"),
+                    Separator("── UNINSTALL ──────────────────────────────────────────────"),
+                    Choice("💣 Uninstall bulkdl (keep files or delete all data)", value="uninstall"),
                     Choice("←  Back to Main Dashboard", value="back"),
                 ],
             )
             if action in (None, "back"):
-                return
+                return False
             elif action == "open_downloads":
                 _open_in_os(dl_root)
                 _pause()
@@ -1471,6 +1476,72 @@ class InteractiveCLI:
                 except Exception as exc:
                     console.print(f"\n  [red]Playwright install failed:[/red] {exc}")
                 _pause()
+            elif action == "uninstall":
+                if self.flow_uninstall():
+                    return True
+
+    def flow_uninstall(self) -> bool:
+        self.render_header("Uninstall bulkdl")
+        picked = _ask_select(
+            "Choose how you want to uninstall bulkdl:",
+            [
+                Choice("📦 Uninstall bulkdl only — KEEP all files (downloads, recipes, adapters, history)", value="keep-files"),
+                Choice("🧹 Uninstall bulkdl & delete workspace data — KEEP downloaded files", value="delete-app-data"),
+                Choice("🗑  Uninstall bulkdl & DELETE ALL files (workspace data + downloaded files)", value="delete-all"),
+                Choice("←  Cancel", value="cancel"),
+            ],
+        )
+        if picked in (None, "cancel"):
+            return False
+
+        mode: UninstallMode = picked  # type: ignore[assignment]
+        plan = build_uninstall_plan(self.paths, mode=mode)
+
+        from bulkdl.cli import _format_uninstall_plan_lines
+
+        console.print()
+        console.print(Panel.fit(_format_uninstall_plan_lines(plan), title="Uninstall Plan", border_style="yellow"))
+        console.print()
+
+        confirm_prompt = (
+            "Permanently delete ALL workspace data & downloaded files and uninstall bulkdl?"
+            if mode == "delete-all"
+            else "Proceed with uninstalling bulkdl?"
+        )
+        if not _ask_confirm(confirm_prompt, default=False):
+            console.print("  [yellow]Uninstall cancelled.[/yellow]")
+            _pause()
+            return False
+
+        # Release DB/runner references before removing .bulkdl/state.db on Windows
+        self.runner = None  # type: ignore[assignment]
+        self.db = None  # type: ignore[assignment]
+        gc.collect()
+
+        result = execute_uninstall(plan, dry_run=False, uninstall_package=True)
+
+        summary_lines = [
+            f"[bold]Package:[/bold] {result.package_message}",
+            f"[bold]Deleted:[/bold] {len(result.deleted_paths)} path(s)",
+            f"[bold]Kept:[/bold]    {len(result.kept_paths)} folder(s)",
+        ]
+        for kept in result.kept_paths:
+            summary_lines.append(f"  • Kept: {kept}")
+        if plan.editable_source_dir:
+            summary_lines.append(f"  • Preserved source repo: {plan.editable_source_dir}")
+        for warn in result.warnings:
+            summary_lines.append(f"[yellow]Warning:[/yellow] {warn}")
+
+        console.print()
+        console.print(
+            Panel.fit(
+                "\n".join(summary_lines),
+                title="Uninstall Complete" if result.package_uninstalled else "Uninstall Finished With Warnings",
+                border_style="green" if result.package_uninstalled else "yellow",
+            )
+        )
+        console.print()
+        return True
 
     def _run_doctor_interactive(self) -> None:
         from bulkdl.cli import doctor as cli_doctor
