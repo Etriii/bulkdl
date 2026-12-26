@@ -18,6 +18,17 @@ from bulkdl.adapters import load_all_adapters
 from bulkdl.browser_session import has_blocking_playwright_input
 from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
+from bulkdl.filters import (
+    FilterSet,
+    add_terms_to_filter_set,
+    expand_filter_set,
+    load_filter_store,
+    parse_categorized_filter_lines,
+    parse_filter_terms,
+    remove_from_filter_set,
+    save_filter_store,
+    validate_url_template,
+)
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
 from bulkdl.portability import export_setup_bundle, import_setup_bundle
 from bulkdl.preflight import PreflightReport, check_url_feasibility
@@ -55,11 +66,13 @@ app = typer.Typer(
     rich_markup_mode="rich",
 )
 queue_app = typer.Typer(help="Inspect, edit, retry, or clear queued download URLs.", no_args_is_help=True)
+filter_app = typer.Typer(help="Configure reusable category & filter search sets, then batch-queue or download matching filters.", no_args_is_help=True)
 recipe_app = typer.Typer(help="List, validate, import, test, or remove JSON recipes & Python adapters.", no_args_is_help=True)
 config_app = typer.Typer(help="View or change persistent settings (default download folder, limit, AI provider).", no_args_is_help=True)
 data_app = typer.Typer(help="Export or import portable setup bundles (recipes, adapters, queue, settings, optional history).", no_args_is_help=True)
 
 app.add_typer(queue_app, name="queue", rich_help_panel=PANEL_DOWNLOAD)
+app.add_typer(filter_app, name="filter", rich_help_panel=PANEL_DOWNLOAD)
 app.add_typer(recipe_app, name="recipe", rich_help_panel=PANEL_AI_RECIPES)
 app.add_typer(config_app, name="config", rich_help_panel=PANEL_SETTINGS)
 app.add_typer(data_app, name="data", rich_help_panel=PANEL_SETTINGS)
@@ -403,6 +416,370 @@ def queue_retry(
     statuses = ("failed", "partial", "completed") if include_completed else ("failed", "partial")
     count = db.reset_jobs(statuses=statuses)
     console.print(f"[green]Reset {count} job(s) to pending.[/green]")
+
+
+# =====================================================================
+# 2b. Configurable Category & Filter Searches (`bulkdl filter ...`)
+# =====================================================================
+def _queue_expanded_filters(
+    paths: WorkspacePaths,
+    db: StateDB,
+    settings: UserSettings,
+    *,
+    targets: list,
+    limit: Optional[int],
+    out: Optional[Path],
+    recipe_name: Optional[str],
+    run_now: bool,
+    dry_run: bool,
+) -> None:
+    if not targets:
+        console.print("[yellow]No matching filter terms found.[/yellow]")
+        return
+
+    base_out = out.expanduser().resolve() if out is not None else resolve_downloads_root(paths.downloads_dir, settings)
+    eff_recipe = None if not recipe_name or recipe_name == "auto" else recipe_name
+    runner = JobRunner(paths, db)
+
+    table = Table(title=f"Filter Search Targets ({len(targets)})")
+    table.add_column("Job ID", justify="right", no_wrap=True)
+    table.add_column("Category", no_wrap=True, style="cyan")
+    table.add_column("Filter", style="bold")
+    table.add_column("Limit", justify="right", no_wrap=True)
+    table.add_column("URL", overflow="fold")
+
+    queued_jobs = []
+    for target in targets:
+        job_out = (base_out / target.relative_subdir).resolve()
+        if dry_run and not run_now:
+            table.add_row("-", target.category, target.term, str(limit) if limit is not None else "all", target.url)
+            continue
+        job, _ = db.add_job(
+            url=target.url,
+            output_dir=str(job_out),
+            limit_count=limit,
+            recipe_name=eff_recipe,
+        )
+        queued_jobs.append(job)
+        table.add_row(
+            str(job.id),
+            target.category,
+            target.term,
+            str(job.limit_count) if job.limit_count is not None else "all",
+            job.url,
+        )
+
+    console.print(table)
+
+    if dry_run and not run_now:
+        console.print("[cyan]Dry run — no jobs were queued.[/cyan]")
+        return
+
+    if not run_now:
+        console.print(f"[green]Queued {len(queued_jobs)} filtered search job(s). Run `bulkdl run` to start downloading.[/green]")
+        return
+
+    for job in queued_jobs:
+        console.rule(f"[bold cyan]Job #{job.id}[/bold cyan] {job.url}")
+        try:
+            summary = runner.run_job(
+                job,
+                limit_override=limit,
+                delay_override=settings.default_delay,
+                dry_run=dry_run,
+                verify_existing_files=settings.verify_files_by_default,
+                on_log=lambda msg: console.print(f"  {msg}"),
+            )
+            r = summary.result
+            console.print(
+                f"  [green]New: {r.downloaded}[/green] | [yellow]Skipped: {r.skipped}[/yellow] | "
+                f"[red]Failed: {r.failed}[/red] ({r.stopped_reason})"
+            )
+        except Exception as exc:
+            console.print(f"  [bold red]Error:[/bold red] {exc}")
+
+
+@filter_app.command("list")
+def filter_list() -> None:
+    """List all user-configured filter search sets."""
+    paths, _, _ = _workspace()
+    store = load_filter_store(paths.state_dir)
+    if not store.sets:
+        console.print(
+            "[yellow]No filter sets configured yet. Create one with "
+            "`bulkdl filter create <name> --url-template \"https://site.com/search?q={query}\"`.[/yellow]"
+        )
+        return
+
+    table = Table(title="Configured Filter Search Sets")
+    table.add_column("Name", style="bold cyan", no_wrap=True)
+    table.add_column("Categories", justify="right", no_wrap=True)
+    table.add_column("Filters", justify="right", no_wrap=True)
+    table.add_column("Default Limit", justify="right", no_wrap=True)
+    table.add_column("Recipe", no_wrap=True)
+    table.add_column("URL Template", overflow="fold")
+    for name, fset in sorted(store.sets.items()):
+        table.add_row(
+            name,
+            str(len(fset.categories)),
+            str(fset.total_filters()),
+            str(fset.default_limit) if fset.default_limit is not None else "all",
+            fset.recipe_name or "auto",
+            fset.url_template,
+        )
+    console.print(table)
+
+
+@filter_app.command("show")
+def filter_show(
+    name: str = typer.Argument(..., help="Filter set name."),
+    search: Optional[str] = typer.Option(None, "--search", "-s", help="Filter displayed categories/terms by keyword."),
+) -> None:
+    """Show categories and filter terms inside a configured filter set."""
+    paths, _, _ = _workspace()
+    store = load_filter_store(paths.state_dir)
+    fset = store.sets.get(name)
+    if fset is None:
+        console.print(f"[red]Filter set '{name}' not found.[/red]")
+        raise typer.Exit(code=1)
+
+    targets = expand_filter_set(fset, search_keyword=search)
+    console.print(
+        Panel.fit(
+            f"[bold]Name:[/bold]          {fset.name}\n"
+            f"[bold]URL Template:[/bold]  [cyan]{fset.url_template}[/cyan]\n"
+            f"[bold]Recipe:[/bold]        {fset.recipe_name or 'auto'}\n"
+            f"[bold]Default Limit:[/bold] {fset.default_limit or 'all'}\n"
+            f"[bold]Categories:[/bold]    {len(fset.categories)} ({fset.total_filters()} total filters)",
+            title=f"Filter Set: {fset.name}",
+        )
+    )
+    if not targets:
+        console.print("[yellow]No filter terms match.[/yellow]")
+        return
+
+    table = Table()
+    table.add_column("Category", style="cyan", no_wrap=True)
+    table.add_column("Filter Term", style="bold")
+    table.add_column("Expanded URL", overflow="fold")
+    for t in targets:
+        table.add_row(t.category, t.term, t.url)
+    console.print(table)
+
+
+@filter_app.command("create")
+def filter_create(
+    name: str = typer.Argument(..., help="Unique name for the filter set (e.g. my-sfx)."),
+    url_template: str = typer.Option(
+        ...,
+        "--url-template",
+        "-u",
+        help="Search URL template containing {query}, {query_plus}, {query_slug}, or {raw}.",
+    ),
+    recipe: str = typer.Option("auto", "--recipe", "-r", help="Recipe/adapter name or 'auto'."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Default max NEW downloads per filter."),
+    category: str = typer.Option("General", "--category", "-c", help="Default category for initial --filters."),
+    filters: Optional[str] = typer.Option(None, "--filters", help="Optional comma-separated initial filter terms."),
+    file: Optional[Path] = typer.Option(None, "--file", "-f", help="Optional text file of filters (`Category: term1, term2` or one term per line)."),
+) -> None:
+    """Create or update a configurable filter search set."""
+    paths, _, _ = _workspace()
+    try:
+        valid_tpl = validate_url_template(url_template)
+    except ValueError as exc:
+        console.print(f"[bold red]Invalid URL template:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    store = load_filter_store(paths.state_dir)
+    existing = store.sets.get(name)
+    fset = FilterSet(
+        name=name.strip(),
+        url_template=valid_tpl,
+        recipe_name=None if recipe == "auto" else recipe,
+        default_limit=limit,
+        categories=dict(existing.categories) if existing else {},
+    )
+
+    added = 0
+    if filters:
+        added += add_terms_to_filter_set(fset, parse_filter_terms(filters), category=category)
+    if file is not None:
+        if not file.exists():
+            console.print(f"[bold red]Filter file not found:[/bold red] {file}")
+            raise typer.Exit(code=1)
+        grouped = parse_categorized_filter_lines(file.read_text(encoding="utf-8"), default_category=category)
+        for cat, terms in grouped.items():
+            added += add_terms_to_filter_set(fset, terms, category=cat)
+
+    store.sets[fset.name] = fset
+    saved = save_filter_store(paths.state_dir, store)
+    console.print(
+        f"[bold green]Saved filter set '{fset.name}'[/bold green] "
+        f"({len(fset.categories)} categories, {fset.total_filters()} filters; +{added} added) -> {saved}"
+    )
+
+
+@filter_app.command("add")
+def filter_add(
+    name: str = typer.Argument(..., help="Existing filter set name."),
+    terms: Optional[str] = typer.Argument(None, help="Comma-separated filter terms (e.g. 'rain on window, distant thunder')."),
+    category: str = typer.Option("General", "--category", "-c", help="Category name for these filters."),
+    file: Optional[Path] = typer.Option(None, "--file", "-f", help="Text file of filters (`Category: term1, term2` or one per line)."),
+) -> None:
+    """Add filter terms or categorized filter lines to an existing filter set."""
+    paths, _, _ = _workspace()
+    store = load_filter_store(paths.state_dir)
+    fset = store.sets.get(name)
+    if fset is None:
+        console.print(f"[red]Filter set '{name}' not found. Create it first with `bulkdl filter create`.[/red]")
+        raise typer.Exit(code=1)
+
+    added = 0
+    if terms:
+        if ":" in terms and "\n" in terms:
+            grouped = parse_categorized_filter_lines(terms, default_category=category)
+            for cat, tlist in grouped.items():
+                added += add_terms_to_filter_set(fset, tlist, category=cat)
+        else:
+            added += add_terms_to_filter_set(fset, parse_filter_terms(terms), category=category)
+
+    if file is not None:
+        if not file.exists():
+            console.print(f"[bold red]Filter file not found:[/bold red] {file}")
+            raise typer.Exit(code=1)
+        grouped = parse_categorized_filter_lines(file.read_text(encoding="utf-8"), default_category=category)
+        for cat, tlist in grouped.items():
+            added += add_terms_to_filter_set(fset, tlist, category=cat)
+
+    if added == 0 and not terms and file is None:
+        console.print("[yellow]Provide comma-separated terms or --file <path>.[/yellow]")
+        raise typer.Exit(code=1)
+
+    save_filter_store(paths.state_dir, store)
+    console.print(
+        f"[green]Added {added} new filter(s) to '{fset.name}'[/green] "
+        f"({len(fset.categories)} categories, {fset.total_filters()} total filters)."
+    )
+
+
+@filter_app.command("remove")
+def filter_remove(
+    name: str = typer.Argument(..., help="Filter set name."),
+    category: Optional[str] = typer.Option(None, "--category", "-c", help="Category to remove (or scope for --term)."),
+    term: Optional[str] = typer.Option(None, "--term", "-t", help="Specific filter term to remove."),
+) -> None:
+    """Remove a filter term, a category, or an entire filter set."""
+    paths, _, _ = _workspace()
+    store = load_filter_store(paths.state_dir)
+    fset = store.sets.get(name)
+    if fset is None:
+        console.print(f"[red]Filter set '{name}' not found.[/red]")
+        raise typer.Exit(code=1)
+
+    if not category and not term:
+        del store.sets[name]
+        save_filter_store(paths.state_dir, store)
+        console.print(f"[green]Deleted filter set '{name}'.[/green]")
+        return
+
+    removed = remove_from_filter_set(fset, category=category, term=term)
+    save_filter_store(paths.state_dir, store)
+    console.print(f"[green]Removed {removed} filter term(s) from '{name}'.[/green]")
+
+
+@filter_app.command("queue")
+def filter_queue(
+    name: str = typer.Argument(..., help="Saved filter set name to expand & queue."),
+    category: Optional[list[str]] = typer.Option(None, "--category", "-c", help="Only include specific category (repeatable)."),
+    terms: Optional[str] = typer.Option(None, "--terms", "-t", help="Only include specific comma-separated filter terms."),
+    search: Optional[str] = typer.Option(None, "--search", "-s", help="Only include categories/terms matching this keyword."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Max NEW downloads per filter term."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Base output folder (subfolders created per category/filter)."),
+    run_now: bool = typer.Option(False, "--run", help="Immediately download all queued filter jobs."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview expanded URLs (or dry-run downloads with --run)."),
+) -> None:
+    """Expand selected categories/filters from a saved set into queued download jobs."""
+    paths, db, settings = _workspace()
+    store = load_filter_store(paths.state_dir)
+    fset = store.sets.get(name)
+    if fset is None:
+        console.print(f"[red]Filter set '{name}' not found.[/red]")
+        raise typer.Exit(code=1)
+
+    parsed_terms = parse_filter_terms(terms) if terms else None
+    targets = expand_filter_set(
+        fset,
+        categories=category,
+        terms_filter=parsed_terms,
+        search_keyword=search,
+    )
+    eff_limit = limit if limit is not None else fset.default_limit
+    _queue_expanded_filters(
+        paths,
+        db,
+        settings,
+        targets=targets,
+        limit=eff_limit,
+        out=out,
+        recipe_name=fset.recipe_name,
+        run_now=run_now,
+        dry_run=dry_run,
+    )
+
+
+@filter_app.command("quick")
+def filter_quick(
+    url_template: str = typer.Option(
+        ...,
+        "--url-template",
+        "-u",
+        help="Search URL template with {query}, {query_plus}, {query_slug}, or {raw}.",
+    ),
+    filters: Optional[str] = typer.Option(None, "--filters", help="Comma-separated filter terms."),
+    file: Optional[Path] = typer.Option(None, "--file", "-f", help="Text file of filters (`Category: term1, term2` or one per line)."),
+    category: str = typer.Option("General", "--category", "-c", help="Category folder name for plain --filters."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Max NEW downloads per filter."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Base output folder."),
+    recipe: str = typer.Option("auto", "--recipe", "-r", help="Recipe/adapter name or 'auto'."),
+    run_now: bool = typer.Option(False, "--run", help="Immediately run queued filter jobs."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview generated URLs without saving."),
+) -> None:
+    """One-shot configurable filter search without saving a filter set first."""
+    paths, db, settings = _workspace()
+    try:
+        valid_tpl = validate_url_template(url_template)
+    except ValueError as exc:
+        console.print(f"[bold red]Invalid URL template:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    temp_set = FilterSet(
+        name="quick-search",
+        url_template=valid_tpl,
+        recipe_name=None if recipe == "auto" else recipe,
+        default_limit=limit,
+    )
+    if filters:
+        add_terms_to_filter_set(temp_set, parse_filter_terms(filters), category=category)
+    if file is not None:
+        if not file.exists():
+            console.print(f"[bold red]Filter file not found:[/bold red] {file}")
+            raise typer.Exit(code=1)
+        grouped = parse_categorized_filter_lines(file.read_text(encoding="utf-8"), default_category=category)
+        for cat, tlist in grouped.items():
+            add_terms_to_filter_set(temp_set, tlist, category=cat)
+
+    targets = expand_filter_set(temp_set)
+    _queue_expanded_filters(
+        paths,
+        db,
+        settings,
+        targets=targets,
+        limit=limit,
+        out=out,
+        recipe_name=temp_set.recipe_name,
+        run_now=run_now,
+        dry_run=dry_run,
+    )
 
 
 def _render_preflight_panel(report: PreflightReport) -> Panel:

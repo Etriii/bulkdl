@@ -12,6 +12,7 @@ from typing import Any, Optional
 from bulkdl import __version__
 from bulkdl.config import WorkspacePaths
 from bulkdl.db import StateDB
+from bulkdl.filters import FilterStore, load_filter_store, save_filter_store
 from bulkdl.models import Recipe
 from bulkdl.settings import UserSettings, load_settings, save_settings
 
@@ -24,6 +25,7 @@ class ExportSummary:
     jobs_count: int
     downloads_count: int
     included_settings: bool
+    filter_sets_count: int = 0
 
 
 @dataclass
@@ -37,6 +39,8 @@ class ImportSummary:
     jobs_skipped: int = 0
     downloads_imported: int = 0
     downloads_skipped: int = 0
+    filter_sets_imported: int = 0
+    filter_sets_skipped: int = 0
     settings_imported: bool = False
     warnings: list[str] = field(default_factory=list)
 
@@ -60,6 +64,7 @@ def export_setup_bundle(
     archive.parent.mkdir(parents=True, exist_ok=True)
 
     settings = load_settings(paths.state_dir)
+    filter_store = load_filter_store(paths.state_dir)
     jobs = db.export_jobs()
     downloads = db.export_downloads() if include_history else []
 
@@ -81,12 +86,14 @@ def export_setup_bundle(
             "adapters": len(adapter_files),
             "jobs": len(jobs),
             "downloads": len(downloads),
+            "filter_sets": len(filter_store.sets),
         },
     }
 
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
         zf.writestr("settings.json", json.dumps(settings.model_dump(mode="json"), indent=2) + "\n")
+        zf.writestr("filter_sets.json", json.dumps(filter_store.model_dump(mode="json"), indent=2) + "\n")
         zf.writestr("jobs.json", json.dumps(jobs, indent=2) + "\n")
         if include_history:
             zf.writestr("downloads.json", json.dumps(downloads, indent=2) + "\n")
@@ -103,6 +110,7 @@ def export_setup_bundle(
         jobs_count=len(jobs),
         downloads_count=len(downloads),
         included_settings=True,
+        filter_sets_count=len(filter_store.sets),
     )
 
 
@@ -171,6 +179,24 @@ def import_setup_bundle(
                     summary.settings_imported = True
             except Exception as exc:
                 summary.warnings.append(f"Could not import settings.json: {exc}")
+
+        # 3b. Configurable filter sets
+        if "filter_sets.json" in names:
+            try:
+                incoming_store = FilterStore.model_validate(json.loads(zf.read("filter_sets.json").decode("utf-8")))
+                current_store = load_filter_store(paths.state_dir)
+                changed = False
+                for set_name, fset in incoming_store.sets.items():
+                    if set_name in current_store.sets and not overwrite:
+                        summary.filter_sets_skipped += 1
+                        continue
+                    current_store.sets[set_name] = fset
+                    summary.filter_sets_imported += 1
+                    changed = True
+                if changed:
+                    save_filter_store(paths.state_dir, current_store)
+            except Exception as exc:
+                summary.warnings.append(f"Could not import filter_sets.json: {exc}")
 
         # 4. Queued jobs
         if import_jobs and "jobs.json" in names:

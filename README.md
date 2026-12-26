@@ -119,6 +119,7 @@ Remove-Item -Recurse -Force "$HOME\bulkdl-workspace"
 | `bulkdl add <urls...> [--file urls.txt] [-n N] [-o dir]` | Queue one or many URLs for batch downloading |
 | `bulkdl run [--job-id ID] [-n N] [--include-completed] [--dry-run]` | Run queued jobs (skips already-downloaded items) |
 | `bulkdl queue list \| edit <id> \| remove <id> \| clear \| retry` | Manage queued URLs |
+| `bulkdl filter list \| show \| create \| add \| remove \| queue \| quick` | Configure reusable category & filter search sets (with `{query}`, `{query_plus}`, `{query_slug}` URL templates) and batch-queue/download matching filters |
 
 ### 3. AI Setup & Recipes
 | Command | Description |

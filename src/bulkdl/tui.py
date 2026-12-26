@@ -23,6 +23,17 @@ from rich.text import Text
 from bulkdl.adapters import load_all_adapters, match_adapter_for_url
 from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
+from bulkdl.filters import (
+    FilterSet,
+    add_terms_to_filter_set,
+    expand_filter_set,
+    load_filter_store,
+    parse_categorized_filter_lines,
+    parse_filter_terms,
+    remove_from_filter_set,
+    save_filter_store,
+    validate_url_template,
+)
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
 from bulkdl.models import DownloadRecord, JobRecord, Recipe
 from bulkdl.portability import default_export_path, export_setup_bundle, import_setup_bundle
@@ -99,6 +110,20 @@ def _ask_confirm(message: str, default: bool = False) -> bool:
         return bool(ans)
     except KeyboardInterrupt:
         return False
+
+
+def _ask_checkbox(message: str, choices: list) -> Optional[list[str]]:
+    try:
+        return questionary.checkbox(
+            message,
+            choices=choices,
+            style=MENU_STYLE,
+            qmark="❯",
+            pointer="▸",
+            instruction="(↑/↓ arrows, Space to toggle, 'a' all, Enter to confirm)",
+        ).ask()
+    except KeyboardInterrupt:
+        return None
 
 
 def _pause(message: str = "Press Enter to continue...") -> None:
@@ -228,6 +253,7 @@ class InteractiveCLI:
                 [
                     Separator("── DOWNLOADS & QUEUE ──────────────────────────────────────"),
                     Choice("➕  Add a new URL (and download or queue it)", value="add_url"),
+                    Choice("🏷   Configurable Filter Searches (categories, batch filter queue & run)", value="filter_searches"),
                     Choice(f"🎯  Select a queued URL to manage / download ({stats['jobs_total']} total)", value="manage_queue"),
                     Choice(f"🚀  Run all queued jobs{pending_badge}", value="run_all"),
                     Choice("📥  Batch-add URLs from a text file", value="add_file"),
@@ -252,6 +278,8 @@ class InteractiveCLI:
                 return
             elif choice == "add_url":
                 self.flow_add_url()
+            elif choice == "filter_searches":
+                self.flow_filter_searches()
             elif choice == "manage_queue":
                 self.flow_manage_queue()
             elif choice == "run_all":
@@ -451,6 +479,401 @@ class InteractiveCLI:
                 continue
             else:
                 return
+
+    # ------------------------------------------------------------------
+    # 1b. Configurable Category & Filter Searches
+    # ------------------------------------------------------------------
+    def flow_filter_searches(self) -> None:
+        while True:
+            self.render_header("Configurable Filter Searches")
+            store = load_filter_store(self.paths.state_dir)
+
+            if store.sets:
+                table = Table(box=box.SIMPLE_HEAVY, expand=True)
+                table.add_column("Filter Set", style="bold cyan", no_wrap=True)
+                table.add_column("Categories", justify="right", no_wrap=True)
+                table.add_column("Filters", justify="right", no_wrap=True)
+                table.add_column("Default Limit", justify="right", no_wrap=True)
+                table.add_column("URL Template", overflow="fold")
+                for name, fset in sorted(store.sets.items()):
+                    table.add_row(
+                        name,
+                        str(len(fset.categories)),
+                        str(fset.total_filters()),
+                        str(fset.default_limit) if fset.default_limit is not None else "all",
+                        fset.url_template,
+                    )
+                console.print(table)
+                console.print()
+            else:
+                console.print(
+                    Panel(
+                        "No filter sets configured yet.\n"
+                        "Create a reusable filter set with your own categories & search terms "
+                        "(e.g. comma-separated lists or `Category: term1, term2` files), or run a quick filter search.",
+                        border_style="blue",
+                    )
+                )
+                console.print()
+
+            choices = [
+                Choice("➕  Create a new configurable filter set", value="__create__"),
+                Choice("⚡  Quick filter search (paste comma-separated filters + URL template)", value="__quick__"),
+            ]
+            if store.sets:
+                choices.append(Separator("── SAVED FILTER SETS ──────────────────────────────────────"))
+                for name, fset in sorted(store.sets.items()):
+                    choices.append(
+                        Choice(
+                            f"📂  {name}  ({len(fset.categories)} categories • {fset.total_filters()} filters)",
+                            value=f"set:{name}",
+                        )
+                    )
+            choices.append(Separator("───────────────────────────────────────────────────────────"))
+            choices.append(Choice("←   Back to Main Dashboard", value="__back__"))
+
+            picked = _ask_select("Filter Searches:", choices)
+            if picked in (None, "__back__"):
+                return
+            elif picked == "__create__":
+                created_name = self._create_filter_set_interactive()
+                if created_name:
+                    self.flow_filter_set_panel(created_name)
+            elif picked == "__quick__":
+                self._quick_filter_search_interactive()
+            elif picked.startswith("set:"):
+                self.flow_filter_set_panel(picked.split(":", 1)[1])
+
+    def _create_filter_set_interactive(self) -> Optional[str]:
+        self.render_header("Create Filter Set")
+        name_raw = _ask_text("Filter set name (e.g. my-sfx, wallpapers, datasets):")
+        if not name_raw or not name_raw.strip():
+            return None
+        name = name_raw.strip()
+
+        console.print(
+            Panel(
+                "Enter a search URL template using one of these placeholders:\n"
+                "  • [bold cyan]{query}[/bold cyan]       URL-encoded (e.g. rain%20on%20window)\n"
+                "  • [bold cyan]{query_plus}[/bold cyan]  Plus-encoded (e.g. rain+on+window)\n"
+                "  • [bold cyan]{query_slug}[/bold cyan]  Hyphen slug (e.g. rain-on-window)",
+                border_style="blue",
+            )
+        )
+        tpl_raw = _ask_text("Search URL template:")
+        if not tpl_raw:
+            return None
+        try:
+            valid_tpl = validate_url_template(tpl_raw)
+        except ValueError as exc:
+            console.print(f"  [red]{exc}[/red]")
+            _pause()
+            return None
+
+        limit_raw = _ask_text(
+            "Default max NEW downloads per filter term (blank = all):",
+            default="3",
+            validate=_validate_optional_pos_int,
+        )
+        if limit_raw is None:
+            return None
+        default_limit = _parse_optional_int(limit_raw)
+
+        fset = FilterSet(name=name, url_template=valid_tpl, default_limit=default_limit)
+
+        initial_terms = _ask_text("Optional initial comma-separated filters (leave blank to add later):")
+        if initial_terms and initial_terms.strip():
+            cat_raw = _ask_text("Category name for these filters:", default="General")
+            add_terms_to_filter_set(fset, parse_filter_terms(initial_terms), category=(cat_raw or "General"))
+
+        store = load_filter_store(self.paths.state_dir)
+        store.sets[fset.name] = fset
+        save_filter_store(self.paths.state_dir, store)
+        console.print(f"\n  [green]Saved filter set '{fset.name}' ({fset.total_filters()} filters).[/green]")
+        _pause()
+        return fset.name
+
+    def _quick_filter_search_interactive(self) -> None:
+        self.render_header("Quick Filter Search")
+        tpl_raw = _ask_text("Search URL template (with {query}, {query_plus}, or {query_slug}):")
+        if not tpl_raw:
+            return
+        try:
+            valid_tpl = validate_url_template(tpl_raw)
+        except ValueError as exc:
+            console.print(f"  [red]{exc}[/red]")
+            _pause()
+            return
+
+        terms_raw = _ask_text("Paste comma-separated filter terms (e.g. rain on window, distant thunder):")
+        if not terms_raw or not terms_raw.strip():
+            return
+        terms = parse_filter_terms(terms_raw)
+        if not terms:
+            console.print("  [yellow]No valid filter terms parsed.[/yellow]")
+            _pause()
+            return
+
+        cat_raw = _ask_text("Category folder name:", default="General")
+        temp_set = FilterSet(name="quick-search", url_template=valid_tpl)
+        add_terms_to_filter_set(temp_set, terms, category=(cat_raw or "General"))
+        targets = expand_filter_set(temp_set)
+        self._queue_or_run_filter_targets(temp_set, targets)
+
+    def flow_filter_set_panel(self, set_name: str) -> None:
+        while True:
+            store = load_filter_store(self.paths.state_dir)
+            fset = store.sets.get(set_name)
+            if fset is None:
+                return
+
+            self.render_header(f"Filter Set — {fset.name}")
+            info = Table.grid(padding=(0, 2))
+            info.add_column(style="bold cyan")
+            info.add_column()
+            info.add_row("Name:", fset.name)
+            info.add_row("URL Template:", fset.url_template)
+            info.add_row("Recipe:", fset.recipe_name or "auto")
+            info.add_row("Default Limit:", str(fset.default_limit) if fset.default_limit else "all")
+            info.add_row("Categories:", f"{len(fset.categories)} ({fset.total_filters()} total filter terms)")
+            console.print(Panel(info, border_style="cyan", box=box.ROUNDED))
+
+            if fset.categories:
+                ctable = Table(box=box.SIMPLE, expand=True)
+                ctable.add_column("Category", style="bold cyan", no_wrap=True)
+                ctable.add_column("Count", justify="right", no_wrap=True)
+                ctable.add_column("Sample Filters", overflow="fold")
+                for cat, terms in fset.categories.items():
+                    preview = ", ".join(terms[:6]) + (f" ... (+{len(terms) - 6} more)" if len(terms) > 6 else "")
+                    ctable.add_row(cat, str(len(terms)), preview)
+                console.print(ctable)
+            console.print()
+
+            action = _ask_select(
+                f"Actions for '{fset.name}':",
+                [
+                    Choice("🎯  Select categories / filters to queue or download", value="select_run"),
+                    Choice("🔎  Search inside this filter set & queue matching terms", value="keyword_run"),
+                    Separator("── CONFIGURE FILTERS ──────────────────────────────────────"),
+                    Choice("➕  Add comma-separated filters to a category", value="add_terms"),
+                    Choice("📂  Import categorized filters from a text file", value="import_file"),
+                    Choice("✏   Edit URL template or default limit", value="edit_meta"),
+                    Choice("🗑   Remove a filter term, category, or this filter set", value="remove"),
+                    Choice("←   Back to Filter Searches", value="back"),
+                ],
+            )
+            if action in (None, "back"):
+                return
+            elif action == "add_terms":
+                cat = _ask_text("Category name:", default="General")
+                if not cat:
+                    continue
+                raw = _ask_text("Paste comma-separated filter terms:")
+                if not raw:
+                    continue
+                added = add_terms_to_filter_set(fset, parse_filter_terms(raw), category=cat)
+                save_filter_store(self.paths.state_dir, store)
+                console.print(f"  [green]Added {added} new filter(s) under '{cat.strip()}'.[/green]")
+                _pause()
+            elif action == "import_file":
+                raw_path = _ask_text("Path to text file (`Category: term1, term2` or one term per line):")
+                if not raw_path:
+                    continue
+                fpath = Path(raw_path.strip().strip('"')).expanduser()
+                if not fpath.exists():
+                    console.print(f"  [red]File not found:[/red] {fpath}")
+                    _pause()
+                    continue
+                grouped = parse_categorized_filter_lines(fpath.read_text(encoding="utf-8"))
+                added = 0
+                for cat, tlist in grouped.items():
+                    added += add_terms_to_filter_set(fset, tlist, category=cat)
+                save_filter_store(self.paths.state_dir, store)
+                console.print(f"  [green]Imported {added} new filter(s) across {len(grouped)} category(ies).[/green]")
+                _pause()
+            elif action == "edit_meta":
+                tpl_raw = _ask_text("Search URL template:", default=fset.url_template)
+                if not tpl_raw:
+                    continue
+                try:
+                    fset.url_template = validate_url_template(tpl_raw)
+                except ValueError as exc:
+                    console.print(f"  [red]{exc}[/red]")
+                    _pause()
+                    continue
+                lim_raw = _ask_text(
+                    "Default NEW limit per filter (blank = all):",
+                    default=str(fset.default_limit) if fset.default_limit else "",
+                    validate=_validate_optional_pos_int,
+                )
+                if lim_raw is not None:
+                    fset.default_limit = _parse_optional_int(lim_raw)
+                save_filter_store(self.paths.state_dir, store)
+                console.print("  [green]Updated filter set settings.[/green]")
+                _pause()
+            elif action == "select_run":
+                if not fset.categories:
+                    console.print("  [yellow]Add some filters first![/yellow]")
+                    _pause()
+                    continue
+                pick_mode = _ask_select(
+                    "Select by:",
+                    [
+                        Choice("Pick categories (checkboxes)", value="categories"),
+                        Choice("Pick individual filter terms (checkboxes)", value="terms"),
+                        Choice("Use ALL filters in this set", value="all"),
+                        Choice("← Cancel", value="cancel"),
+                    ],
+                )
+                if pick_mode in (None, "cancel"):
+                    continue
+                if pick_mode == "categories":
+                    picked_cats = _ask_checkbox(
+                        "Select categories to include:",
+                        [Choice(f"{cat} ({len(terms)} filters)", value=cat) for cat, terms in fset.categories.items()],
+                    )
+                    if not picked_cats:
+                        continue
+                    targets = expand_filter_set(fset, categories=picked_cats)
+                elif pick_mode == "terms":
+                    term_choices = []
+                    for cat, terms in fset.categories.items():
+                        term_choices.append(Separator(f"── {cat} ──"))
+                        for t in terms:
+                            term_choices.append(Choice(t, value=t))
+                    picked_terms = _ask_checkbox("Select specific filters:", term_choices)
+                    if not picked_terms:
+                        continue
+                    targets = expand_filter_set(fset, terms_filter=picked_terms)
+                else:
+                    targets = expand_filter_set(fset)
+                self._queue_or_run_filter_targets(fset, targets)
+            elif action == "keyword_run":
+                kw = _ask_text("Search keyword (matches category or filter name):")
+                if not kw or not kw.strip():
+                    continue
+                targets = expand_filter_set(fset, search_keyword=kw)
+                if not targets:
+                    console.print(f"  [yellow]No filters matched '{kw}'.[/yellow]")
+                    _pause()
+                    continue
+                self._queue_or_run_filter_targets(fset, targets)
+            elif action == "remove":
+                rm_choice = _ask_select(
+                    "What do you want to remove?",
+                    [
+                        Choice("Remove a specific filter term", value="term"),
+                        Choice("Remove an entire category", value="category"),
+                        Choice(f"Delete entire filter set '{fset.name}'", value="set"),
+                        Choice("← Cancel", value="cancel"),
+                    ],
+                )
+                if rm_choice == "set":
+                    if _ask_confirm(f"Delete filter set '{fset.name}'?", default=False):
+                        del store.sets[set_name]
+                        save_filter_store(self.paths.state_dir, store)
+                        console.print(f"  [yellow]Deleted filter set '{set_name}'.[/yellow]")
+                        _pause()
+                        return
+                elif rm_choice == "category" and fset.categories:
+                    cat_pick = _ask_select("Select category to delete:", [Choice(c, value=c) for c in fset.categories] + [Choice("← Cancel", value="__cancel__")])
+                    if cat_pick and cat_pick != "__cancel__":
+                        cnt = remove_from_filter_set(fset, category=cat_pick)
+                        save_filter_store(self.paths.state_dir, store)
+                        console.print(f"  [yellow]Removed category '{cat_pick}' ({cnt} filters).[/yellow]")
+                        _pause()
+                elif rm_choice == "term":
+                    term_raw = _ask_text("Exact filter term to remove:")
+                    if term_raw and term_raw.strip():
+                        cnt = remove_from_filter_set(fset, term=term_raw)
+                        save_filter_store(self.paths.state_dir, store)
+                        console.print(f"  [yellow]Removed {cnt} matching term(s).[/yellow]")
+                        _pause()
+
+    def _queue_or_run_filter_targets(self, fset: FilterSet, targets: list) -> None:
+        if not targets:
+            console.print("  [yellow]No filter targets selected.[/yellow]")
+            _pause()
+            return
+
+        console.print()
+        preview = Table(title=f"Selected Filters ({len(targets)})", box=box.SIMPLE_HEAVY, expand=True)
+        preview.add_column("Category", style="cyan", no_wrap=True)
+        preview.add_column("Filter", style="bold")
+        preview.add_column("Generated URL", overflow="fold")
+        for t in targets[:20]:
+            preview.add_row(t.category, t.term, t.url)
+        if len(targets) > 20:
+            preview.add_row("...", f"+{len(targets) - 20} more", "")
+        console.print(preview)
+        console.print()
+
+        # Run a quick pre-flight check on the first generated URL so the user gets an early heads-up
+        if not self._run_preflight_gate(targets[0].url, matched_name=fset.recipe_name):
+            return
+
+        settings = load_settings(self.paths.state_dir)
+        default_lim = fset.default_limit if fset.default_limit is not None else settings.default_limit
+        lim_raw = _ask_text(
+            "Max NEW downloads per filter term (blank = all):",
+            default=str(default_lim) if default_lim is not None else "",
+            validate=_validate_optional_pos_int,
+        )
+        if lim_raw is None:
+            return
+        limit_count = _parse_optional_int(lim_raw)
+
+        dl_root = resolve_downloads_root(self.paths.downloads_dir, settings)
+        out_raw = _ask_text("Base output folder (subfolders created per category/filter):", default=str(dl_root))
+        if out_raw is None:
+            return
+        base_out = Path((out_raw.strip() or str(dl_root))).expanduser().resolve()
+
+        act = _ask_select(
+            f"What do you want to do with these {len(targets)} filtered search URLs?",
+            [
+                Choice("🚀  Queue all & start downloading now", value="run"),
+                Choice("🔍  Queue all & dry-run preview", value="dry_run"),
+                Choice("📥  Queue all only (download later)", value="queue_only"),
+                Choice("←   Cancel", value="cancel"),
+            ],
+        )
+        if act in (None, "cancel"):
+            return
+
+        jobs = []
+        for t in targets:
+            job, _ = self.db.add_job(
+                url=t.url,
+                output_dir=str((base_out / t.relative_subdir).resolve()),
+                limit_count=limit_count,
+                recipe_name=fset.recipe_name,
+            )
+            jobs.append(job)
+
+        console.print(f"\n  [green]Queued {len(jobs)} filtered search job(s) under {base_out}.[/green]")
+        if act == "queue_only":
+            _pause()
+            return
+
+        is_dry = act == "dry_run"
+        for job in jobs:
+            console.rule(f"[bold cyan]{'DRY RUN' if is_dry else 'DOWNLOADING'} — Job #{job.id}[/bold cyan]")
+            try:
+                summary = self.runner.run_job(
+                    job,
+                    limit_override=limit_count,
+                    dry_run=is_dry,
+                    on_log=lambda msg: console.print(f"  {msg}"),
+                )
+                r = summary.result
+                console.print(
+                    f"  [green]New: {r.downloaded}[/green] | [yellow]Skipped: {r.skipped}[/yellow] | "
+                    f"[red]Failed: {r.failed}[/red] ({r.stopped_reason})"
+                )
+            except Exception as exc:
+                console.print(f"  [bold red]Error:[/bold red] {exc}")
+        _pause()
 
     # ------------------------------------------------------------------
     # 2. Select & Manage Any Queued URL
