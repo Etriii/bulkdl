@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from bulkdl.browser_session import wait_for_user_input
 from bulkdl.engines.http_engine import DEFAULT_USER_AGENT
 from bulkdl.recipes import recipe_json_schema
 from bulkdl.utils import resolve_url, url_to_slug
@@ -316,7 +317,10 @@ def inspect_browser(
                     "          so bulkdl records the exact network & DOM flow.\n"
                 )
                 try:
-                    input("          Press ENTER here when ready to save the AI inspection bundle... ")
+                    wait_for_user_input(
+                        page,
+                        "          Press ENTER here when ready to save the AI inspection bundle... ",
+                    )
                 except EOFError:
                     pass
 

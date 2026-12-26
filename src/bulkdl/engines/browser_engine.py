@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import random
 import re
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
+from bulkdl.browser_session import sleep_with_browser, wait_for_user_input
 from bulkdl.engines.base import BaseEngine, DownloadedFile, EngineRunResult
 from bulkdl.models import DiscoveredItem
 from bulkdl.utils import (
@@ -180,7 +182,7 @@ class BrowserEngine(BaseEngine):
                             result.stopped_reason = "limit_reached"
                             return result
 
-                        self.polite_sleep(delay_override)
+                        self._polite_sleep_page(page, delay_override)
 
                     next_url = self._next_page_url(page, url, page_num)
                     page_num += self.recipe.pagination.page_step
@@ -239,13 +241,23 @@ class BrowserEngine(BaseEngine):
             "    Complete it manually in the open browser window, then press ENTER here to continue (or type 'q' to stop): "
         )
         try:
-            answer = input(msg).strip().lower()
+            answer = wait_for_user_input(page, msg).strip().lower()
         except EOFError:
             return False
         if answer in ("q", "quit", "stop"):
             return False
         page.wait_for_timeout(1200)
         return not self._is_human_check_visible(page)
+
+    def _polite_sleep_page(self, page: Any, delay_override: Optional[float] = None) -> None:
+        if delay_override is not None:
+            delay = max(0.0, delay_override)
+        else:
+            low = max(0.0, self.recipe.rate_limit.min_delay_seconds)
+            high = max(low, self.recipe.rate_limit.max_delay_seconds)
+            delay = random.uniform(low, high) if high > 0 else 0.0
+        if delay > 0:
+            sleep_with_browser(page, delay)
 
     def _discover_css_items(self, page: Any, page_index: int) -> list[DiscoveredItem]:
         assert self.recipe.css is not None

@@ -11,9 +11,10 @@ import inspect
 import re
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
+from bulkdl.browser_session import sleep_with_browser, wait_for_user_input
 from bulkdl.engines.base import DownloadedFile, EngineRunResult
 from bulkdl.models import DiscoveredItem
 from bulkdl.utils import format_filename, sha256_file, unique_path
@@ -63,6 +64,14 @@ class AdapterContext:
     def log(self, message: str) -> None:
         if self._on_log:
             self._on_log(message)
+
+    def wait_for_user(self, page_or_context: Any, prompt: str) -> str:
+        """Pause for terminal input without freezing Playwright's browser tabs/network."""
+        return wait_for_user_input(page_or_context, prompt)
+
+    def sleep_with_browser(self, page_or_context: Any, seconds: float) -> None:
+        """Sleep politely while keeping Playwright's sync driver pipe drained."""
+        sleep_with_browser(page_or_context, seconds)
 
     def reached_limit(self) -> bool:
         return self.limit_new is not None and self.result.downloaded >= self.limit_new
@@ -247,6 +256,10 @@ class MySiteAdapter(SiteAdapter):
         #     page = context.pages[0] if context.pages else context.new_page()
         #     page.goto(url, wait_until="domcontentloaded", timeout=60000)
         #     ctx.mark_page_scanned()
+        #     # IMPORTANT: When pausing for manual login/verification or sleeping while Playwright is open,
+        #     # ALWAYS use `ctx.wait_for_user(page, "...")` and `ctx.sleep_with_browser(page, seconds)`
+        #     # instead of raw `input()` or `time.sleep()`, so Playwright's driver pipe stays drained
+        #     # and new browser tabs / verification frames never freeze.
         #     # For each item discovered:
         #     #   if ctx.is_downloaded(item_id, title=title, source_url=page.url, download_url=dl_url):
         #     #       ctx.record_skipped(item_id, title, source_url=page.url, download_url=dl_url)

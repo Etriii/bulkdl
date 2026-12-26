@@ -15,6 +15,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from bulkdl.adapters import load_all_adapters
+from bulkdl.browser_session import has_blocking_playwright_input
 from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
@@ -884,7 +885,23 @@ def doctor() -> None:
 
     try:
         adapters = load_all_adapters(paths.adapters_dir)
-        table.add_row("Python Adapters", "[green]OK[/green]", f"{len(adapters)} loaded ({', '.join(sorted(adapters)) or 'none'})")
+        blocking_adapters: list[str] = []
+        for adp_name, (_, adp_path) in sorted(adapters.items()):
+            try:
+                src_text = adp_path.read_text(encoding="utf-8")
+                if has_blocking_playwright_input(src_text):
+                    blocking_adapters.append(adp_name)
+            except Exception:
+                pass
+        if blocking_adapters:
+            table.add_row(
+                "Python Adapters",
+                "[yellow]WARN[/yellow]",
+                f"{len(adapters)} loaded ({', '.join(sorted(adapters))}) — "
+                f"replace raw input() with ctx.wait_for_user(page, ...) in: {', '.join(blocking_adapters)}",
+            )
+        else:
+            table.add_row("Python Adapters", "[green]OK[/green]", f"{len(adapters)} loaded ({', '.join(sorted(adapters)) or 'none'})")
     except Exception as exc:
         table.add_row("Python Adapters", "[red]ERROR[/red]", str(exc))
 

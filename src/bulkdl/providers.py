@@ -137,8 +137,8 @@ Create `{adapter_target}` implementing `SiteAdapter`:
 Requirements & Rules:
 1. Extract a **stable unique `item_id`** per resource so `bulkdl` accurately skips already-downloaded items across runs.
 2. Support **pagination** (next button, query param like `?pagi=2`, infinite scroll, or API cursor) so `--limit N` downloads up to N *new* resources even if the first page is already downloaded.
-3. Use polite rate-limiting delays between downloads.
-4. **Never attempt to solve or bypass CAPTCHAs, Cloudflare Turnstile, or anti-bot challenges.** If a human verification or login gate appears in Playwright, run headed (`headless=False`) with the persistent profile `{paths.browser_profile_dir}` and pause with `input()` so the user can complete it manually in the browser window.
+3. Use polite rate-limiting delays between downloads (use `ctx.sleep_with_browser(page, delay)` when Playwright is open instead of raw `time.sleep()`).
+4. **Never attempt to solve or bypass CAPTCHAs, Cloudflare Turnstile, or anti-bot challenges.** If a human verification or login gate appears in Playwright, run headed (`headless=False`) with the persistent profile `{paths.browser_profile_dir}` and pause with `ctx.wait_for_user(page, "...")` — **NEVER call raw `input()` directly while a Playwright browser is open**, because blocking Python's main thread stalls Playwright's driver pipe and freezes new browser tabs/pages on Windows.
 5. Before finishing, test your solution with a safe dry run:
    `bulkdl download "{url}" --recipe "{slug}" --limit 3 --dry-run`
    (or test a 1-item real download if appropriate) and confirm it discovers items cleanly without errors.
