@@ -24,6 +24,7 @@ from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
 from bulkdl.models import DownloadRecord, JobRecord, Recipe
+from bulkdl.portability import default_export_path, export_setup_bundle, import_setup_bundle
 from bulkdl.providers import CliProvider, detect_providers, run_provider_setup
 from bulkdl.recipes import (
     RecipeError,
@@ -33,6 +34,7 @@ from bulkdl.recipes import (
     save_recipe,
 )
 from bulkdl.runner import JobRunner
+from bulkdl.settings import UserSettings, load_settings, resolve_downloads_root, save_settings
 from bulkdl.utils import format_bytes, url_to_slug
 
 console = Console()
@@ -189,6 +191,8 @@ class InteractiveCLI:
         stats = self.db.summary_stats()
         recipes = load_all_recipes(self.paths.recipes_dir)
         adapters = load_all_adapters(self.paths.adapters_dir)
+        settings = load_settings(self.paths.state_dir)
+        dl_root = resolve_downloads_root(self.paths.downloads_dir, settings)
 
         grid = Table.grid(expand=True)
         grid.add_column(ratio=1)
@@ -199,7 +203,7 @@ class InteractiveCLI:
             f"[bold cyan]Downloads[/bold cyan]\n[white]{stats['downloads_count']}[/white] files ({format_bytes(stats['downloads_bytes'])})",
             f"[bold cyan]Queue[/bold cyan]\n[cyan]{stats['jobs_pending']}[/cyan] pending • [green]{stats['jobs_completed']}[/green] done • [red]{stats['jobs_failed']}[/red] failed",
             f"[bold cyan]Recipes / Adapters[/bold cyan]\n[white]{len(recipes)}[/white] JSON • [white]{len(adapters)}[/white] Python",
-            f"[bold cyan]Workspace[/bold cyan]\n[dim]{self.paths.root}[/dim]",
+            f"[bold cyan]Saves To[/bold cyan]\n[dim]{dl_root}[/dim]",
         )
 
         title_text = Text.assemble(
@@ -226,11 +230,14 @@ class InteractiveCLI:
                     Choice("📥  Batch-add URLs from a text file", value="add_file"),
                     Separator("── LIBRARY & HISTORY ──────────────────────────────────────"),
                     Choice(f"📜  Browse all downloads — paginated ({stats['downloads_count']} files)", value="browse_downloads"),
+                    Choice("🩺  Verify downloaded files on disk (find missing / pruned)", value="verify_files"),
                     Separator("── AI FLOW & RECIPES ──────────────────────────────────────"),
                     Choice("🤖  Setup a URL with AI CLI (Antigravity / Codex / Claude)", value="ai_setup"),
                     Choice("🧠  Inspect a site's download flow (capture prompt.md)", value="inspect"),
                     Choice("🧩  Recipes & Adapters manager (view, import, clipboard)", value="recipes"),
-                    Separator("── WORKSPACE & CONTROLS ───────────────────────────────────"),
+                    Separator("── SETUP DATA, SETTINGS & CONTROLS ────────────────────────"),
+                    Choice("📦  Export / Import setup data (recipes, adapters, queue, settings)", value="portability"),
+                    Choice("⚙   Settings (default download folder, limit, AI provider)", value="settings"),
                     Choice("🛠   Workspace folders, Playwright setup & maintenance", value="tools"),
                     Choice("🚪  Exit bulkdl", value="exit"),
                 ],
@@ -249,12 +256,18 @@ class InteractiveCLI:
                 self.flow_add_from_file()
             elif choice == "browse_downloads":
                 self.flow_browse_downloads()
+            elif choice == "verify_files":
+                self.flow_verify_files()
             elif choice == "ai_setup":
                 self.flow_ai_setup()
             elif choice == "inspect":
                 self.flow_inspect_site()
             elif choice == "recipes":
                 self.flow_recipes_manager()
+            elif choice == "portability":
+                self.flow_portability()
+            elif choice == "settings":
+                self.flow_settings()
             elif choice == "tools":
                 self.flow_tools_menu()
 
@@ -311,16 +324,19 @@ class InteractiveCLI:
                         except RecipeError:
                             pass
 
+            settings = load_settings(self.paths.state_dir)
+            default_lim_str = str(settings.default_limit) if settings.default_limit is not None else ""
             limit_raw = _ask_text(
                 "How many NEW resources to download? (already-downloaded are skipped; blank = all):",
-                default="15",
+                default=default_lim_str,
                 validate=_validate_optional_pos_int,
             )
             if limit_raw is None:
                 return
             limit_count = _parse_optional_int(limit_raw)
 
-            default_out = str((self.paths.downloads_dir / url_to_slug(url)).resolve())
+            dl_root = resolve_downloads_root(self.paths.downloads_dir, settings)
+            default_out = str((dl_root / url_to_slug(url)).resolve())
             out_raw = _ask_text("Output folder:", default=default_out)
             if out_raw is None:
                 return
@@ -639,15 +655,21 @@ class InteractiveCLI:
             _pause()
             return
 
-        limit_raw = _ask_text("Max NEW downloads per URL (blank = all):", default="20", validate=_validate_optional_pos_int)
+        settings = load_settings(self.paths.state_dir)
+        limit_raw = _ask_text(
+            "Max NEW downloads per URL (blank = all):",
+            default=str(settings.default_limit) if settings.default_limit is not None else "",
+            validate=_validate_optional_pos_int,
+        )
         if limit_raw is None:
             return
         limit_count = _parse_optional_int(limit_raw)
 
-        base_out_raw = _ask_text("Base output directory:", default=str(self.paths.downloads_dir))
+        dl_root = resolve_downloads_root(self.paths.downloads_dir, settings)
+        base_out_raw = _ask_text("Base output directory:", default=str(dl_root))
         if base_out_raw is None:
             return
-        base_out = Path(base_out_raw.strip() or str(self.paths.downloads_dir)).expanduser().resolve()
+        base_out = Path(base_out_raw.strip() or str(dl_root)).expanduser().resolve()
 
         added = 0
         updated = 0
@@ -894,9 +916,15 @@ class InteractiveCLI:
         url = url.strip()
         built_name = self._run_ai_provider_setup_for_url(url)
         if _ask_confirm("Add this URL to your queue now?", default=True):
-            limit_raw = _ask_text("How many NEW items to download? (blank = all):", default="15", validate=_validate_optional_pos_int)
+            settings = load_settings(self.paths.state_dir)
+            limit_raw = _ask_text(
+                "How many NEW items to download? (blank = all):",
+                default=str(settings.default_limit) if settings.default_limit is not None else "",
+                validate=_validate_optional_pos_int,
+            )
             limit_count = _parse_optional_int(limit_raw or "")
-            default_out = str((self.paths.downloads_dir / url_to_slug(url)).resolve())
+            dl_root = resolve_downloads_root(self.paths.downloads_dir, settings)
+            default_out = str((dl_root / url_to_slug(url)).resolve())
             out_raw = _ask_text("Output folder:", default=default_out)
             out_dir = str(Path((out_raw or default_out).strip()).expanduser().resolve())
             job, _ = self.db.add_job(url=url, output_dir=out_dir, limit_count=limit_count, recipe_name=built_name)
@@ -1221,23 +1249,187 @@ class InteractiveCLI:
         _pause()
 
     # ------------------------------------------------------------------
-    # 7. Workspace, Folders & Maintenance Controls
+    # 7. Verify Disk Files, Settings, and Export / Import Setup Data
+    # ------------------------------------------------------------------
+    def flow_verify_files(self) -> None:
+        self.render_header("Verify Downloaded Files on Disk")
+        present, missing = self.db.verify_downloaded_files()
+        console.print(
+            Panel.fit(
+                f"[green]Present on disk:[/green] {len(present)} file(s)\n"
+                f"[{'red' if missing else 'green'}]Missing from disk:[/{'red' if missing else 'green'}] {len(missing)} file(s)",
+                border_style="green" if not missing else "yellow",
+            )
+        )
+        if missing:
+            table = Table(box=box.SIMPLE_HEAVY, expand=True)
+            table.add_column("ID", justify="right", no_wrap=True)
+            table.add_column("Handler", no_wrap=True)
+            table.add_column("Title", overflow="fold")
+            table.add_column("Expected Path", overflow="fold")
+            for rec in missing[:25]:
+                table.add_row(str(rec.id), rec.recipe_name, rec.title[:40], rec.file_path)
+            console.print(table)
+            if _ask_confirm("Prune missing entries from SQLite so future runs will re-download them?", default=False):
+                removed = self.db.delete_download_records([r.id for r in missing])
+                console.print(f"  [green]Pruned {removed} missing record(s).[/green]")
+        _pause()
+
+    def flow_portability(self) -> None:
+        while True:
+            self.render_header("Export & Import Setup Data")
+            action = _ask_select(
+                "Choose a setup data action:",
+                [
+                    Choice("📤 Export setup data to a portable .zip bundle", value="export"),
+                    Choice("📥 Import setup data from a .zip bundle", value="import"),
+                    Choice("←  Back to Main Dashboard", value="back"),
+                ],
+            )
+            if action in (None, "back"):
+                return
+            elif action == "export":
+                default_zip = str(default_export_path(self.paths.root))
+                out_raw = _ask_text("Save export ZIP to:", default=default_zip)
+                if not out_raw:
+                    continue
+                include_hist = _ask_confirm("Include downloaded-items skip history in the export?", default=False)
+                summary = export_setup_bundle(
+                    self.paths,
+                    self.db,
+                    Path(out_raw.strip().strip('"')),
+                    include_history=include_hist,
+                )
+                console.print(
+                    Panel.fit(
+                        f"[bold green]Setup exported![/bold green]\n"
+                        f"Archive:          [cyan]{summary.archive_path}[/cyan]\n"
+                        f"JSON recipes:     {summary.recipes_count}\n"
+                        f"Python adapters:  {summary.adapters_count}\n"
+                        f"Queued jobs:      {summary.jobs_count}\n"
+                        f"Download history: {summary.downloads_count}",
+                        border_style="green",
+                    )
+                )
+                _pause()
+            elif action == "import":
+                in_raw = _ask_text("Path to bulkdl-setup-*.zip file:")
+                if not in_raw:
+                    continue
+                overwrite = _ask_confirm("Overwrite existing recipes, adapters, and settings if they already exist?", default=False)
+                import_hist = _ask_confirm("Import download skip-history if present in the bundle?", default=True)
+                try:
+                    summary = import_setup_bundle(
+                        self.paths,
+                        self.db,
+                        Path(in_raw.strip().strip('"')),
+                        overwrite=overwrite,
+                        import_history=import_hist,
+                    )
+                    console.print(
+                        Panel.fit(
+                            f"[bold green]Setup imported![/bold green]\n"
+                            f"JSON recipes:     [green]{summary.recipes_imported} imported[/green], [yellow]{summary.recipes_skipped} skipped[/yellow]\n"
+                            f"Python adapters:  [green]{summary.adapters_imported} imported[/green], [yellow]{summary.adapters_skipped} skipped[/yellow]\n"
+                            f"Queued jobs:      [green]{summary.jobs_imported} imported[/green], [yellow]{summary.jobs_skipped} skipped[/yellow]\n"
+                            f"Download history: [green]{summary.downloads_imported} imported[/green], [yellow]{summary.downloads_skipped} skipped[/yellow]\n"
+                            f"Settings updated: {'yes' if summary.settings_imported else 'no'}",
+                            border_style="green",
+                        )
+                    )
+                except Exception as exc:
+                    console.print(f"  [bold red]Import failed:[/bold red] {exc}")
+                _pause()
+
+    def flow_settings(self) -> None:
+        while True:
+            self.render_header("Settings")
+            settings = load_settings(self.paths.state_dir)
+            dl_root = resolve_downloads_root(self.paths.downloads_dir, settings)
+
+            table = Table(box=box.SIMPLE_HEAVY, expand=True)
+            table.add_column("Setting", style="bold cyan", no_wrap=True)
+            table.add_column("Current Value", overflow="fold")
+            table.add_row("Default Downloads Folder", str(dl_root))
+            table.add_row("Default NEW Limit", str(settings.default_limit) if settings.default_limit is not None else "all")
+            table.add_row("Default AI CLI Provider", settings.default_provider)
+            table.add_row("Default Delay (seconds)", str(settings.default_delay) if settings.default_delay is not None else "(recipe default)")
+            table.add_row("Re-download Missing Files", str(settings.verify_files_by_default))
+            console.print(table)
+            console.print()
+
+            action = _ask_select(
+                "Edit a setting:",
+                [
+                    Choice("📁 Change default downloads folder", value="download_dir"),
+                    Choice("🔢 Change default NEW download limit", value="limit"),
+                    Choice("🤖 Change default AI CLI provider", value="provider"),
+                    Choice("⏱  Change default delay between downloads", value="delay"),
+                    Choice("🩺 Toggle verify missing files by default", value="verify"),
+                    Choice("🔄 Reset all settings to defaults", value="reset"),
+                    Choice("←  Back to Main Dashboard", value="back"),
+                ],
+            )
+            if action in (None, "back"):
+                return
+            elif action == "download_dir":
+                raw = _ask_text("New default downloads folder (leave blank to use workspace default):", default=str(dl_root))
+                if raw is not None:
+                    cleaned = raw.strip().strip('"')
+                    if cleaned:
+                        target = Path(cleaned).expanduser().resolve()
+                        target.mkdir(parents=True, exist_ok=True)
+                        settings.default_download_dir = str(target)
+                    else:
+                        settings.default_download_dir = None
+                    save_settings(self.paths.state_dir, settings)
+            elif action == "limit":
+                raw = _ask_text("Default NEW limit (blank = all):", default=str(settings.default_limit or ""), validate=_validate_optional_pos_int)
+                if raw is not None:
+                    settings.default_limit = _parse_optional_int(raw)
+                    save_settings(self.paths.state_dir, settings)
+            elif action == "provider":
+                picked = _ask_select(
+                    "Default AI CLI provider:",
+                    [Choice(p.display_name, value=p.key) for p in detect_providers()],
+                )
+                if picked:
+                    settings.default_provider = picked
+                    save_settings(self.paths.state_dir, settings)
+            elif action == "delay":
+                raw = _ask_text("Default delay in seconds (blank = use recipe default):", default=str(settings.default_delay or ""))
+                if raw is not None:
+                    cleaned = raw.strip()
+                    settings.default_delay = float(cleaned) if cleaned else None
+                    save_settings(self.paths.state_dir, settings)
+            elif action == "verify":
+                settings.verify_files_by_default = not settings.verify_files_by_default
+                save_settings(self.paths.state_dir, settings)
+            elif action == "reset":
+                save_settings(self.paths.state_dir, UserSettings())
+
+    # ------------------------------------------------------------------
+    # 8. Workspace, Folders & Maintenance Controls
     # ------------------------------------------------------------------
     def flow_tools_menu(self) -> None:
         while True:
             self.render_header("Workspace & Controls")
+            settings = load_settings(self.paths.state_dir)
+            dl_root = resolve_downloads_root(self.paths.downloads_dir, settings)
             action = _ask_select(
                 "Workspace controls:",
                 [
                     Separator("── OPEN FOLDERS ───────────────────────────────────────────"),
-                    Choice(f"📁 Open Downloads folder ({self.paths.downloads_dir})", value="open_downloads"),
+                    Choice(f"📁 Open Downloads folder ({dl_root})", value="open_downloads"),
                     Choice(f"📁 Open Recipes folder ({self.paths.recipes_dir})", value="open_recipes"),
+                    Choice(f"📁 Open Python Adapters folder ({self.paths.adapters_dir})", value="open_adapters"),
                     Choice(f"📁 Open Inspections folder ({self.paths.inspections_dir})", value="open_inspections"),
                     Separator("── QUEUE MAINTENANCE ──────────────────────────────────────"),
                     Choice("🔄 Reset failed & partial jobs back to pending", value="retry_failed"),
                     Choice("🧹 Clear completed jobs from queue (keeps download history)", value="clear_done"),
                     Choice("🗑  Clear ALL queued jobs (keeps download history)", value="clear_all"),
-                    Separator("── BROWSER ENGINE ─────────────────────────────────────────"),
+                    Separator("── DIAGNOSTICS & BROWSER ENGINE ───────────────────────────"),
+                    Choice("🩺 Run System Doctor (Python, Playwright, DB, Recipes, AI CLIs)", value="doctor"),
                     Choice("🌐 Install / update Playwright Chromium browser", value="install_playwright"),
                     Choice("←  Back to Main Dashboard", value="back"),
                 ],
@@ -1245,10 +1437,13 @@ class InteractiveCLI:
             if action in (None, "back"):
                 return
             elif action == "open_downloads":
-                _open_in_os(self.paths.downloads_dir)
+                _open_in_os(dl_root)
                 _pause()
             elif action == "open_recipes":
                 _open_in_os(self.paths.recipes_dir)
+                _pause()
+            elif action == "open_adapters":
+                _open_in_os(self.paths.adapters_dir)
                 _pause()
             elif action == "open_inspections":
                 _open_in_os(self.paths.inspections_dir)
@@ -1266,6 +1461,8 @@ class InteractiveCLI:
                     cnt = self.db.clear_jobs()
                     console.print(f"  [yellow]Cleared {cnt} job(s).[/yellow]")
                     _pause()
+            elif action == "doctor":
+                self._run_doctor_interactive()
             elif action == "install_playwright":
                 console.print("\n  [cyan]Running `python -m playwright install chromium`...[/cyan]\n")
                 try:
@@ -1274,6 +1471,13 @@ class InteractiveCLI:
                 except Exception as exc:
                     console.print(f"\n  [red]Playwright install failed:[/red] {exc}")
                 _pause()
+
+    def _run_doctor_interactive(self) -> None:
+        from bulkdl.cli import doctor as cli_doctor
+
+        self.render_header("System Doctor")
+        cli_doctor()
+        _pause()
 
 
 def launch_interactive_cli(root: Optional[Path] = None) -> None:

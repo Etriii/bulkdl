@@ -1,34 +1,55 @@
 # bulkdl — Interactive & Scalable Bulk Resource Downloader
 
-Install once on your machine, then type `bulkdl` from **any terminal** to launch the interactive CLI dashboard — or run direct subcommands for automation.
+Install once on your machine, then type `bulkdl` from **any terminal** to launch the interactive CLI dashboard — or run categorized subcommands for scripting.
 
-## Launch Interactive CLI
-
-```powershell
-bulkdl
-```
-
-Inside the interactive dashboard:
-- **Add a new URL**: asks for the URL, then lets you pick either an existing recipe/adapter **OR launch a local AI CLI provider (`Antigravity CLI`, `Codex CLI`, `Claude Code`, `Gemini CLI`)** to inspect the website, build a reusable JSON recipe (`recipes/*.json`) or custom Python + Playwright click-downloader (`adapters/*.py`), and immediately download or preview.
-- **Select a queued URL to manage / download**: run now, run with custom options (override limit, delay, max pages, headed/headless browser, re-download missing files), dry-run, edit settings, open output folder, reset, or remove.
-- **Browse all downloads (paginated)**: Next/Previous/Jump page, configurable page size, search, filter by recipe, on-disk status, and 1-click open file/folder.
-- **AI Flow Inspector & Recipes/Adapters Manager**: capture live DOM/network/click flow into `prompt.md`, copy/import recipes via clipboard, view source files, or test URL matching.
+## Where Downloads Go
+- By default:
+  - Inside a workspace folder (containing `.bulkdl/` or `recipes/`): `<workspace>/downloads/<url-slug>/`
+  - From anywhere else on your machine: `~/bulkdl-workspace/downloads/<url-slug>/`
+- Set your own permanent download folder once:
+  ```powershell
+  bulkdl config set --download-dir "D:\Downloads\bulkdl"
+  ```
+- Or override per URL with `--out <folder>` (or when prompted inside `bulkdl`).
 
 ---
 
-## All CLI Commands
+## Categorized CLI Commands (`bulkdl --help`)
 
-| Command | What it does |
+### 1. Interactive
+| Command | Description |
 | --- | --- |
-| `bulkdl` or `bulkdl ui` | Opens the interactive arrow-key CLI dashboard |
-| `bulkdl setup <url> [--provider agy\|codex\|claude\|gemini] [--capture/--no-capture] [--auto]` | Launches a local AI CLI to inspect `<url>` and program a reusable recipe or Python/Playwright click adapter |
-| `bulkdl providers` | Shows which local AI CLI providers (`agy`, `codex`, `claude`, `gemini`) are detected on `PATH` |
-| `bulkdl download <url> [--limit N] [--out dir] [--recipe name] [--dry-run]` | One-shot: queues `<url>` and downloads up to `N` **NEW** resources (skipping already-downloaded) |
-| `bulkdl add <url...> [--file urls.txt] [--limit N] [--out dir] [--recipe auto]` | Adds one or many URLs to the persistent SQLite download queue |
-| `bulkdl run [--job-id ID] [--limit N] [--include-completed] [--dry-run] [--headed/--headless]` | Runs queued jobs (skipping already-downloaded items) |
-| `bulkdl queue list \| remove <id> \| clear \| retry` | Inspects and manages queued URL jobs |
-| `bulkdl history [--page P] [--page-size N] [--recipe name] [--search text]` | Paginated download history from SQLite |
-| `bulkdl status` | Shows total downloaded files, disk size, queue summary, recipes, and Python adapters |
-| `bulkdl inspect <url> [--http]` | Captures DOM + network + browser clicks into `inspections/.../prompt.md` |
-| `bulkdl recipe list \| validate <file> \| import <file> \| schema` | Lists, validates, and imports JSON recipes and Python adapters |
-| `bulkdl init` | Initializes `.bulkdl/`, `recipes/`, `adapters/`, `downloads/`, `inspections/` |
+| `bulkdl` or `bulkdl ui` | Launch the interactive arrow-key CLI dashboard |
+
+### 2. Downloading & Queue
+| Command | Description |
+| --- | --- |
+| `bulkdl download <url> [-n N] [-o dir] [--dry-run]` | One-shot: download up to `N` **NEW** resources (skipping already-downloaded) |
+| `bulkdl add <urls...> [--file urls.txt] [-n N] [-o dir]` | Queue one or many URLs for batch downloading |
+| `bulkdl run [--job-id ID] [-n N] [--include-completed] [--dry-run]` | Run queued jobs (skips already-downloaded items) |
+| `bulkdl queue list \| edit <id> \| remove <id> \| clear \| retry` | Manage queued URLs |
+
+### 3. AI Setup & Recipes
+| Command | Description |
+| --- | --- |
+| `bulkdl setup <url> [--provider agy\|codex\|claude\|gemini]` | Launch a local AI CLI to inspect `<url>` and build a JSON recipe or Python/Playwright click-adapter |
+| `bulkdl inspect <url> [--http]` | Capture DOM + network + browser clicks into `prompt.md` + `bundle.md` |
+| `bulkdl providers` | List detected local AI CLI providers on `PATH` |
+| `bulkdl recipe list \| validate \| import \| test <url> \| remove \| schema` | Manage JSON recipes & custom Python adapters |
+
+### 4. Library & History
+| Command | Description |
+| --- | --- |
+| `bulkdl history [--page P] [--page-size N] [--recipe R] [--search S]` | Paginated download history from SQLite |
+| `bulkdl verify [--prune-missing]` | Check recorded files on disk; optionally prune deleted files to re-download |
+| `bulkdl open [downloads\|recipes\|adapters\|inspections\|workspace]` | Open folder in File Explorer |
+| `bulkdl status` | Show download destination, storage used, queue counts, recipes & adapters |
+
+### 5. Setup Data & Settings
+| Command | Description |
+| --- | --- |
+| `bulkdl config show \| set \| reset` | Configure default download folder, default limit, default AI provider, delay |
+| `bulkdl data export [file.zip] [--include-history]` | Export recipes, Python adapters, queued URLs, settings, and optional skip-history |
+| `bulkdl data import <file.zip> [--overwrite]` | Import a portable setup ZIP into your workspace |
+| `bulkdl doctor` | Check Python, Playwright Chromium, SQLite DB, recipes, adapters & AI CLIs |
+| `bulkdl init` | Initialize workspace directories |

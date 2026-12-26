@@ -374,6 +374,98 @@ class StateDB:
             ).fetchall()
             return [str(r["recipe_name"]) for r in rows]
 
+    def export_jobs(self) -> list[dict[str, object]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM jobs ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def export_downloads(self) -> list[dict[str, object]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM downloads ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    def import_downloads(
+        self,
+        records: list[dict[str, object]],
+        *,
+        overwrite: bool = False,
+    ) -> tuple[int, int]:
+        """Import download ledger records. Returns (imported_count, skipped_count)."""
+        imported = 0
+        skipped = 0
+        with self._connect() as conn:
+            for rec in records:
+                item_key = str(rec.get("item_key") or "").strip()
+                if not item_key:
+                    continue
+                exists = conn.execute("SELECT 1 FROM downloads WHERE item_key = ?", (item_key,)).fetchone()
+                if exists and not overwrite:
+                    skipped += 1
+                    continue
+                dl_url = str(rec.get("download_url")) if rec.get("download_url") else None
+                canonical_dl = canonicalize_url(dl_url) if dl_url else None
+                conn.execute(
+                    """
+                    INSERT INTO downloads (
+                        job_id, recipe_name, item_key, item_id, title,
+                        source_url, download_url, canonical_download_url,
+                        file_path, size_bytes, sha256, status, downloaded_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(item_key) DO UPDATE SET
+                        recipe_name = excluded.recipe_name,
+                        item_id = excluded.item_id,
+                        title = excluded.title,
+                        source_url = excluded.source_url,
+                        download_url = excluded.download_url,
+                        canonical_download_url = excluded.canonical_download_url,
+                        file_path = excluded.file_path,
+                        size_bytes = excluded.size_bytes,
+                        sha256 = excluded.sha256,
+                        status = excluded.status,
+                        downloaded_at = excluded.downloaded_at
+                    """,
+                    (
+                        None,
+                        str(rec.get("recipe_name") or "imported"),
+                        item_key,
+                        str(rec.get("item_id") or item_key),
+                        str(rec.get("title") or item_key),
+                        str(rec.get("source_url") or ""),
+                        dl_url,
+                        canonical_dl,
+                        str(rec.get("file_path") or ""),
+                        int(rec.get("size_bytes") or 0),
+                        str(rec.get("sha256") or ""),
+                        str(rec.get("status") or "completed"),
+                        str(rec.get("downloaded_at") or _utc_now()),
+                    ),
+                )
+                imported += 1
+        return imported, skipped
+
+    def verify_downloaded_files(self) -> tuple[list[DownloadRecord], list[DownloadRecord]]:
+        """Return (present_records, missing_records) based on whether file_path exists on disk."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM downloads WHERE status = 'completed' ORDER BY id DESC").fetchall()
+        present: list[DownloadRecord] = []
+        missing: list[DownloadRecord] = []
+        for r in rows:
+            rec = self._row_to_download(r)
+            if Path(rec.file_path).exists():
+                present.append(rec)
+            else:
+                missing.append(rec)
+        return present, missing
+
+    def delete_download_records(self, record_ids: list[int]) -> int:
+        if not record_ids:
+            return 0
+        placeholders = ",".join("?" for _ in record_ids)
+        with self._connect() as conn:
+            cur = conn.execute(f"DELETE FROM downloads WHERE id IN ({placeholders})", tuple(record_ids))
+            return cur.rowcount
+
     def summary_stats(self) -> dict[str, int]:
         with self._connect() as conn:
             dl_row = conn.execute(

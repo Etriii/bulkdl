@@ -1,7 +1,11 @@
-"""Typer + Rich command-line interface for bulkdl."""
+"""Typer + Rich command-line interface for bulkdl with categorized command panels."""
 
 from __future__ import annotations
 
+import math
+import os
+import subprocess
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -14,6 +18,7 @@ from bulkdl.adapters import load_all_adapters
 from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
+from bulkdl.portability import export_setup_bundle, import_setup_bundle
 from bulkdl.providers import detect_providers, get_provider, run_provider_setup
 from bulkdl.recipes import (
     RecipeError,
@@ -24,21 +29,63 @@ from bulkdl.recipes import (
     save_recipe,
 )
 from bulkdl.runner import JobRunner
+from bulkdl.settings import UserSettings, load_settings, resolve_downloads_root, save_settings
 from bulkdl.utils import format_bytes, url_to_slug
 
 console = Console()
+
+PANEL_INTERACTIVE = "1. Interactive"
+PANEL_DOWNLOAD = "2. Downloading & Queue"
+PANEL_AI_RECIPES = "3. AI Setup & Recipes"
+PANEL_LIBRARY = "4. Library & History"
+PANEL_SETTINGS = "5. Setup Data & Settings"
+
 app = typer.Typer(
     name="bulkdl",
-    help="Scalable recipe-driven bulk resource downloader with interactive CLI, AI flow inspection, and SQLite deduplication.",
+    help="Scalable recipe-driven bulk resource downloader with interactive CLI, AI provider setup, and SQLite deduplication.",
     invoke_without_command=True,
+    rich_markup_mode="rich",
 )
-queue_app = typer.Typer(help="Inspect and manage queued download URLs.", no_args_is_help=True)
-recipe_app = typer.Typer(help="Manage and validate site download recipes.", no_args_is_help=True)
+queue_app = typer.Typer(help="Inspect, edit, retry, or clear queued download URLs.", no_args_is_help=True)
+recipe_app = typer.Typer(help="List, validate, import, test, or remove JSON recipes & Python adapters.", no_args_is_help=True)
+config_app = typer.Typer(help="View or change persistent settings (default download folder, limit, AI provider).", no_args_is_help=True)
+data_app = typer.Typer(help="Export or import portable setup bundles (recipes, adapters, queue, settings, optional history).", no_args_is_help=True)
 
-app.add_typer(queue_app, name="queue")
-app.add_typer(recipe_app, name="recipe")
+app.add_typer(queue_app, name="queue", rich_help_panel=PANEL_DOWNLOAD)
+app.add_typer(recipe_app, name="recipe", rich_help_panel=PANEL_AI_RECIPES)
+app.add_typer(config_app, name="config", rich_help_panel=PANEL_SETTINGS)
+app.add_typer(data_app, name="data", rich_help_panel=PANEL_SETTINGS)
 
 
+def _workspace(root: Optional[Path] = None) -> tuple[WorkspacePaths, StateDB, UserSettings]:
+    paths = get_workspace_paths(root)
+    paths.ensure_dirs()
+    db = StateDB(paths.db_path)
+    settings = load_settings(paths.state_dir)
+    return paths, db, settings
+
+
+def _default_output_for_url(paths: WorkspacePaths, settings: UserSettings, url: str, out: Optional[Path]) -> Path:
+    if out is not None:
+        return out.expanduser().resolve()
+    base = resolve_downloads_root(paths.downloads_dir, settings)
+    return (base / url_to_slug(url)).resolve()
+
+
+def _open_folder_in_os(target: Path) -> None:
+    resolved = target.expanduser().resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    if sys.platform.startswith("win"):
+        os.startfile(str(resolved))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(resolved)])
+    else:
+        subprocess.Popen(["xdg-open", str(resolved)])
+
+
+# =====================================================================
+# 1. Interactive
+# =====================================================================
 @app.callback()
 def _root_callback(ctx: typer.Context) -> None:
     """Launch the interactive CLI dashboard when called with no subcommand."""
@@ -48,58 +95,327 @@ def _root_callback(ctx: typer.Context) -> None:
         launch_interactive_cli()
 
 
-@app.command("ui")
+@app.command("ui", rich_help_panel=PANEL_INTERACTIVE)
 def ui_command() -> None:
-    """Launch the interactive CLI dashboard (same as running `bulkdl` with no arguments)."""
+    """Launch the interactive arrow-key CLI dashboard (same as running `bulkdl`)."""
     from bulkdl.tui import launch_interactive_cli
 
     launch_interactive_cli()
 
 
-def _workspace(root: Optional[Path] = None) -> tuple[WorkspacePaths, StateDB]:
-    paths = get_workspace_paths(root)
-    paths.ensure_dirs()
-    db = StateDB(paths.db_path)
-    return paths, db
+# =====================================================================
+# 2. Downloading & Queue
+# =====================================================================
+@app.command(rich_help_panel=PANEL_DOWNLOAD)
+def download(
+    url: str = typer.Argument(..., help="URL path to download resources from."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Max NEW resources to download (skips already-downloaded)."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output directory (defaults to configured downloads folder / <url-slug>)."),
+    recipe: str = typer.Option("auto", "--recipe", "-r", help="Recipe/adapter name or 'auto'."),
+    max_pages: Optional[int] = typer.Option(None, "--max-pages", min=1, help="Max pages to scan."),
+    delay: Optional[float] = typer.Option(None, "--delay", min=0.0, help="Delay in seconds between downloads."),
+    headed: Optional[bool] = typer.Option(None, "--headed/--headless", help="Override browser visibility."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview NEW vs SKIPPED items without downloading."),
+    verify_files: Optional[bool] = typer.Option(None, "--verify-files/--no-verify-files", help="Re-download if the previously saved file is missing on disk."),
+) -> None:
+    """One-shot shortcut: queue a URL and immediately download up to N NEW resources."""
+    paths, db, settings = _workspace()
+    job_out = _default_output_for_url(paths, settings, url, out)
+    job, _ = db.add_job(
+        url=url,
+        output_dir=str(job_out),
+        limit_count=limit,
+        recipe_name=None if recipe == "auto" else recipe,
+    )
+    runner = JobRunner(paths, db)
+    headless_override = None if headed is None else (not headed)
+    eff_delay = delay if delay is not None else settings.default_delay
+    eff_verify = settings.verify_files_by_default if verify_files is None else verify_files
 
+    console.rule(f"[bold cyan]Downloading[/bold cyan] {url}")
+    try:
+        summary = runner.run_job(
+            job,
+            limit_override=limit,
+            max_pages=max_pages,
+            delay_override=eff_delay,
+            headless_override=headless_override,
+            dry_run=dry_run,
+            verify_existing_files=eff_verify,
+            on_log=lambda msg: console.print(f"  {msg}"),
+        )
+    except RecipeError as exc:
+        console.print(f"[bold red]Recipe error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
 
-def _default_output_for_url(paths: WorkspacePaths, url: str, out: Optional[Path]) -> Path:
-    if out is not None:
-        return out.resolve()
-    return (paths.downloads_dir / url_to_slug(url)).resolve()
-
-
-@app.command()
-def init() -> None:
-    """Initialize workspace folders (.bulkdl/, recipes/, downloads/, inspections/)."""
-    paths, _ = _workspace()
+    res = summary.result
     console.print(
         Panel.fit(
-            f"[bold green]Initialized bulkdl workspace[/bold green]\n"
-            f"Database:    {paths.db_path}\n"
-            f"Recipes:     {paths.recipes_dir}\n"
-            f"Downloads:   {paths.downloads_dir}\n"
-            f"Inspections: {paths.inspections_dir}",
-            title="bulkdl",
+            f"Handler: [bold]{summary.recipe_name}[/bold]\n"
+            f"Saved to: [cyan]{job.output_dir}[/cyan]\n"
+            f"Pages scanned: {res.pages_scanned} | "
+            f"[green]New downloaded: {res.downloaded}[/green] | "
+            f"[yellow]Skipped (already downloaded): {res.skipped}[/yellow] | "
+            f"[red]Failed: {res.failed}[/red]\n"
+            f"Result: {res.stopped_reason}" + (f" ({res.error})" if res.error else ""),
+            title="Download Complete" if not dry_run else "Dry Run Complete",
         )
     )
 
 
-@app.command()
+@app.command(rich_help_panel=PANEL_DOWNLOAD)
+def add(
+    urls: list[str] = typer.Argument(None, help="One or more URLs to queue for downloading."),
+    file: Optional[Path] = typer.Option(None, "--file", "-f", help="Text file with one URL per line (# comments ignored)."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Max NEW resources to download per URL (skips already-downloaded)."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output directory (defaults to configured downloads folder / <url-slug>)."),
+    recipe: str = typer.Option("auto", "--recipe", "-r", help="Recipe or Python adapter name, or 'auto'."),
+    allow_duplicate: bool = typer.Option(False, "--allow-duplicate", help="Queue even if this URL is already pending."),
+) -> None:
+    """Queue one or many URLs for scalable batch downloading."""
+    paths, db, settings = _workspace()
+    target_urls: list[str] = list(urls or [])
+    if file is not None:
+        if not file.exists():
+            console.print(f"[bold red]URL file not found:[/bold red] {file}")
+            raise typer.Exit(code=1)
+        for line in file.read_text(encoding="utf-8").splitlines():
+            cleaned = line.strip()
+            if cleaned and not cleaned.startswith("#"):
+                target_urls.append(cleaned)
+
+    if not target_urls:
+        console.print("[yellow]No URLs provided. Pass URLs as arguments or use --file urls.txt.[/yellow]")
+        raise typer.Exit(code=1)
+
+    runner = JobRunner(paths, db)
+    table = Table(title="Queued URLs")
+    table.add_column("Job ID", justify="right", no_wrap=True)
+    table.add_column("Action", no_wrap=True)
+    table.add_column("Handler", no_wrap=True)
+    table.add_column("New Limit", justify="right", no_wrap=True)
+    table.add_column("Output Dir", overflow="fold")
+    table.add_column("URL", overflow="fold")
+
+    for url in target_urls:
+        matched_name: Optional[str] = None
+        try:
+            _, matched = runner.resolve_handler(url, preferred_name=recipe)
+            matched_name = matched.name
+        except RecipeError:
+            matched_name = None if recipe == "auto" else recipe
+
+        if out is not None and len(target_urls) > 1:
+            job_out = (out.expanduser() / url_to_slug(url)).resolve()
+        else:
+            job_out = _default_output_for_url(paths, settings, url, out)
+
+        job, created = db.add_job(
+            url=url,
+            output_dir=str(job_out),
+            limit_count=limit,
+            recipe_name=matched_name if recipe != "auto" else None,
+            allow_duplicate=allow_duplicate,
+        )
+        table.add_row(
+            str(job.id),
+            "[green]Added[/green]" if created else "[yellow]Updated[/yellow]",
+            matched_name or "[red]unmatched[/red]",
+            str(job.limit_count) if job.limit_count is not None else "all",
+            str(job.output_dir),
+            job.url,
+        )
+
+    console.print(table)
+
+
+@app.command(rich_help_panel=PANEL_DOWNLOAD)
+def run(
+    job_id: Optional[int] = typer.Option(None, "--job-id", help="Run only a specific job ID."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Override max NEW downloads per job for this run."),
+    max_pages: Optional[int] = typer.Option(None, "--max-pages", min=1, help="Safety cap on pages scanned per job."),
+    delay: Optional[float] = typer.Option(None, "--delay", min=0.0, help="Override delay (seconds) between downloads."),
+    headed: Optional[bool] = typer.Option(None, "--headed/--headless", help="Override browser visibility for browser recipes."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Discover and show NEW vs SKIPPED items without downloading."),
+    include_completed: bool = typer.Option(False, "--include-completed", "--all", help="Also re-run completed jobs to fetch additional NEW items."),
+    verify_files: Optional[bool] = typer.Option(None, "--verify-files/--no-verify-files", help="Re-download items whose local file was deleted from disk."),
+) -> None:
+    """Execute queued download jobs, skipping already-downloaded resources."""
+    paths, db, settings = _workspace()
+    runner = JobRunner(paths, db)
+
+    if job_id is not None:
+        job = db.get_job(job_id)
+        if job is None:
+            console.print(f"[bold red]Job #{job_id} not found.[/bold red]")
+            raise typer.Exit(code=1)
+        jobs = [job]
+    else:
+        jobs = db.get_runnable_jobs(include_completed=include_completed)
+
+    if not jobs:
+        console.print("[yellow]No runnable jobs in the queue. Add URLs with `bulkdl add <url>` or pass `--include-completed`.[/yellow]")
+        return
+
+    headless_override = None if headed is None else (not headed)
+    eff_delay = delay if delay is not None else settings.default_delay
+    eff_verify = settings.verify_files_by_default if verify_files is None else verify_files
+
+    summary_table = Table(title="Run Summary" + (" (DRY RUN)" if dry_run else ""))
+    summary_table.add_column("Job", justify="right", no_wrap=True)
+    summary_table.add_column("Handler", no_wrap=True)
+    summary_table.add_column("Pages", justify="right", no_wrap=True)
+    summary_table.add_column("New", justify="right", style="green", no_wrap=True)
+    summary_table.add_column("Skipped", justify="right", style="yellow", no_wrap=True)
+    summary_table.add_column("Failed", justify="right", style="red", no_wrap=True)
+    summary_table.add_column("Status", overflow="fold")
+
+    for job in jobs:
+        console.rule(f"[bold cyan]Job #{job.id}[/bold cyan] {job.url}")
+        try:
+            summary = runner.run_job(
+                job,
+                limit_override=limit,
+                max_pages=max_pages,
+                delay_override=eff_delay,
+                headless_override=headless_override,
+                dry_run=dry_run,
+                verify_existing_files=eff_verify,
+                on_log=lambda msg: console.print(f"  {msg}"),
+            )
+            res = summary.result
+            status_text = res.stopped_reason if not res.error else f"{res.stopped_reason}: {res.error}"
+            summary_table.add_row(
+                str(job.id),
+                summary.recipe_name,
+                str(res.pages_scanned),
+                str(res.downloaded),
+                str(res.skipped),
+                str(res.failed),
+                status_text,
+            )
+        except RecipeError as exc:
+            console.print(f"  [bold red]Recipe error:[/bold red] {exc}")
+            if not dry_run:
+                db.update_job(job.id, status="failed", last_error=str(exc))
+            summary_table.add_row(str(job.id), "-", "0", "0", "0", "0", f"error: {exc}")
+
+    console.print()
+    console.print(summary_table)
+
+
+@queue_app.command("list")
+def queue_list(
+    status: Optional[str] = typer.Option(None, "--status", help="Filter by status (pending, running, partial, completed, failed)."),
+) -> None:
+    """Show all queued URL jobs."""
+    _, db, _ = _workspace()
+    jobs = db.list_jobs(status=status)
+    if not jobs:
+        console.print("[yellow]Queue is empty.[/yellow]")
+        return
+
+    table = Table(title="Download Queue")
+    table.add_column("ID", justify="right", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Handler", no_wrap=True)
+    table.add_column("Limit", justify="right", no_wrap=True)
+    table.add_column("New", justify="right", style="green", no_wrap=True)
+    table.add_column("Skipped", justify="right", style="yellow", no_wrap=True)
+    table.add_column("Failed", justify="right", style="red", no_wrap=True)
+    table.add_column("URL", overflow="fold")
+
+    for j in jobs:
+        table.add_row(
+            str(j.id),
+            j.status,
+            j.recipe_name or "auto",
+            str(j.limit_count) if j.limit_count is not None else "all",
+            str(j.downloaded_total),
+            str(j.skipped_total),
+            str(j.failed_total),
+            j.url,
+        )
+    console.print(table)
+
+
+@queue_app.command("edit")
+def queue_edit(
+    job_id: int = typer.Argument(..., help="Job ID to edit."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="New download limit."),
+    clear_limit: bool = typer.Option(False, "--no-limit", help="Remove download limit (download all)."),
+    recipe: Optional[str] = typer.Option(None, "--recipe", "-r", help="Recipe/adapter name, or 'auto'."),
+    out: Optional[Path] = typer.Option(None, "--out", "-o", help="New output directory."),
+) -> None:
+    """Update limit, recipe/adapter, or output folder for a queued job."""
+    _, db, _ = _workspace()
+    job = db.get_job(job_id)
+    if job is None:
+        console.print(f"[red]Job #{job_id} not found.[/red]")
+        raise typer.Exit(code=1)
+
+    new_limit = None if clear_limit else (limit if limit is not None else job.limit_count)
+    new_recipe = None if recipe == "auto" else (recipe if recipe is not None else job.recipe_name)
+    new_out = str(out.expanduser().resolve()) if out is not None else job.output_dir
+    updated = db.edit_job(job_id, limit_count=new_limit, recipe_name=new_recipe, output_dir=new_out)
+    assert updated is not None
+    console.print(
+        f"[green]Updated Job #{updated.id}:[/green] handler={updated.recipe_name or 'auto'}, "
+        f"limit={updated.limit_count or 'all'}, out={updated.output_dir}"
+    )
+
+
+@queue_app.command("remove")
+def queue_remove(job_id: int = typer.Argument(..., help="Job ID to remove from the queue.")) -> None:
+    """Remove a specific job from the queue (keeps downloaded files & skip-history)."""
+    _, db, _ = _workspace()
+    if db.remove_job(job_id):
+        console.print(f"[green]Removed job #{job_id}.[/green]")
+    else:
+        console.print(f"[red]Job #{job_id} not found.[/red]")
+        raise typer.Exit(code=1)
+
+
+@queue_app.command("clear")
+def queue_clear(
+    status: Optional[str] = typer.Option(None, "--status", help="Only clear jobs with this status (e.g. completed)."),
+) -> None:
+    """Clear queued jobs (keeps download deduplication history intact)."""
+    _, db, _ = _workspace()
+    removed = db.clear_jobs(status=status)
+    console.print(f"[green]Cleared {removed} job(s).[/green]")
+
+
+@queue_app.command("retry")
+def queue_retry(
+    include_completed: bool = typer.Option(False, "--include-completed", help="Also reset completed jobs back to pending."),
+) -> None:
+    """Reset failed/partial jobs back to pending so the next `bulkdl run` retries them."""
+    _, db, _ = _workspace()
+    statuses = ("failed", "partial", "completed") if include_completed else ("failed", "partial")
+    count = db.reset_jobs(statuses=statuses)
+    console.print(f"[green]Reset {count} job(s) to pending.[/green]")
+
+
+# =====================================================================
+# 3. AI Setup & Recipes
+# =====================================================================
+@app.command(rich_help_panel=PANEL_AI_RECIPES)
 def setup(
     url: str = typer.Argument(..., help="Target URL path for an AI CLI provider to research & build a downloader for."),
-    provider: str = typer.Option("agy", "--provider", "-p", help="AI CLI provider: agy (Antigravity), codex, claude, or gemini."),
+    provider: Optional[str] = typer.Option(None, "--provider", "-p", help="AI CLI provider: agy (Antigravity), codex, claude, or gemini."),
     capture: bool = typer.Option(True, "--capture/--no-capture", help="Pre-capture live DOM/network flow with Playwright before launching the AI CLI."),
     http_capture: bool = typer.Option(False, "--http-capture", help="Use fast HTTP capture instead of browser capture."),
     auto: bool = typer.Option(False, "--auto", help="Run provider non-interactively instead of an interactive session."),
 ) -> None:
-    """Ask a local AI CLI (Antigravity / Codex / Claude / Gemini) to inspect a URL and build a reusable recipe or Python adapter."""
-    paths, _ = _workspace()
-    prov = get_provider(provider)
+    """Ask a local AI CLI (Antigravity / Codex / Claude / Gemini) to inspect a URL and build a recipe or Python click-adapter."""
+    paths, _, settings = _workspace()
+    chosen_key = provider or settings.default_provider
+    prov = get_provider(chosen_key)
     if prov is None or not prov.installed:
         installed = [p.key for p in detect_providers() if p.installed]
         console.print(
-            f"[bold red]Provider '{provider}' is not installed on PATH.[/bold red] "
+            f"[bold red]Provider '{chosen_key}' is not installed on PATH.[/bold red] "
             f"Detected providers: {', '.join(installed) or '(none)'}"
         )
         raise typer.Exit(code=1)
@@ -130,25 +446,7 @@ def setup(
     console.print(f"[green]{prov.display_name} exited with code {rc}.[/green] Brief: {prompt_file}")
 
 
-@app.command()
-def providers() -> None:
-    """List supported local AI CLI providers and whether they are installed on PATH."""
-    table = Table(title="AI CLI Providers")
-    table.add_column("Key", style="bold cyan", no_wrap=True)
-    table.add_column("Provider", no_wrap=True)
-    table.add_column("Status", no_wrap=True)
-    table.add_column("Executable", overflow="fold")
-    for prov in detect_providers():
-        table.add_row(
-            prov.key,
-            prov.display_name,
-            "[green]installed[/green]" if prov.installed else "[dim]not found[/dim]",
-            prov.executable_path or "-",
-        )
-    console.print(table)
-
-
-@app.command()
+@app.command(rich_help_panel=PANEL_AI_RECIPES)
 def inspect(
     url: str = typer.Argument(..., help="Target URL path to inspect (e.g. https://pixabay.com/sound-effects/search/ai/)."),
     http: bool = typer.Option(False, "--http", help="Use fast HTTP HTML capture instead of opening a Playwright browser."),
@@ -156,8 +454,8 @@ def inspect(
     wait_seconds: float = typer.Option(3.0, "--wait", help="Seconds to wait after page load before capturing."),
     non_interactive: bool = typer.Option(False, "--non-interactive", help="Skip waiting for ENTER during browser capture."),
 ) -> None:
-    """Capture a site's download flow and generate a zero-API-cost prompt for Codex Plus / Gemini Pro."""
-    paths, _ = _workspace()
+    """Capture a site's download flow into `prompt.md` + `bundle.md` (zero API cost)."""
+    paths, _, _ = _workspace()
     console.print(f"[cyan]Inspecting[/cyan] {url} using {'HTTP' if http else 'Playwright browser'} mode...")
     try:
         if http:
@@ -178,12 +476,9 @@ def inspect(
     console.print(
         Panel.fit(
             f"[bold green]Inspection bundle created[/bold green]\n"
-            f"AI Prompt (paste into Codex Plus / Gemini Pro / Antigravity):\n"
-            f"  [bold]{artifacts.prompt_md_path}[/bold]\n"
-            f"Compact Summary:\n"
-            f"  {artifacts.bundle_md_path}\n"
-            f"Raw JSON:\n"
-            f"  {artifacts.raw_json_path}\n\n"
+            f"AI Prompt:  [bold]{artifacts.prompt_md_path}[/bold]\n"
+            f"Summary:    {artifacts.bundle_md_path}\n"
+            f"Raw JSON:   {artifacts.raw_json_path}\n\n"
             f"Counts: {len(capture.get('download_candidates', []))} DOM candidates, "
             f"{len(capture.get('captured_media_requests', []))} media requests, "
             f"{len(capture.get('captured_json_requests', []))} JSON APIs, "
@@ -193,272 +488,28 @@ def inspect(
     )
 
 
-@app.command()
-def add(
-    urls: list[str] = typer.Argument(None, help="One or more URLs to queue for downloading."),
-    file: Optional[Path] = typer.Option(None, "--file", "-f", help="Text file with one URL per line (# comments ignored)."),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Max NEW resources to download per URL (skips already-downloaded)."),
-    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output directory (defaults to downloads/<url-slug>/)."),
-    recipe: str = typer.Option("auto", "--recipe", "-r", help="Recipe name to bind, or 'auto' to auto-match."),
-    allow_duplicate: bool = typer.Option(False, "--allow-duplicate", help="Queue even if this URL is already pending."),
-) -> None:
-    """Queue one or many URLs for scalable batch downloading."""
-    paths, db = _workspace()
-    target_urls: list[str] = list(urls or [])
-    if file is not None:
-        if not file.exists():
-            console.print(f"[bold red]URL file not found:[/bold red] {file}")
-            raise typer.Exit(code=1)
-        for line in file.read_text(encoding="utf-8").splitlines():
-            cleaned = line.strip()
-            if cleaned and not cleaned.startswith("#"):
-                target_urls.append(cleaned)
-
-    if not target_urls:
-        console.print("[yellow]No URLs provided. Pass URLs as arguments or use --file urls.txt.[/yellow]")
-        raise typer.Exit(code=1)
-
-    recipes = load_all_recipes(paths.recipes_dir)
-    table = Table(title="Queued URLs")
-    table.add_column("Job ID", justify="right", no_wrap=True)
-    table.add_column("Action", no_wrap=True)
-    table.add_column("Recipe", no_wrap=True)
-    table.add_column("New Limit", justify="right", no_wrap=True)
-    table.add_column("Output Dir", overflow="fold")
-    table.add_column("URL", overflow="fold")
-
-    for url in target_urls:
-        matched_name: Optional[str] = None
-        try:
-            matched = match_recipe_for_url(url, recipes, preferred_name=recipe)
-            matched_name = matched.name
-        except RecipeError:
-            matched_name = None if recipe == "auto" else recipe
-
-        # When multiple URLs are added with a single --out base folder, keep each URL in a subfolder unless 1 URL
-        if out is not None and len(target_urls) > 1:
-            job_out = (out / url_to_slug(url)).resolve()
-        else:
-            job_out = _default_output_for_url(paths, url, out)
-
-        job, created = db.add_job(
-            url=url,
-            output_dir=str(job_out),
-            limit_count=limit,
-            recipe_name=matched_name if recipe != "auto" else None,
-            allow_duplicate=allow_duplicate,
-        )
-        table.add_row(
-            str(job.id),
-            "[green]Added[/green]" if created else "[yellow]Updated[/yellow]",
-            matched_name or "[red]unmatched[/red]",
-            str(job.limit_count) if job.limit_count is not None else "all",
-            str(job.output_dir),
-            job.url,
-        )
-
-    console.print(table)
-
-
-@app.command()
-def run(
-    job_id: Optional[int] = typer.Option(None, "--job-id", help="Run only a specific job ID."),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Override max NEW downloads per job for this run."),
-    max_pages: Optional[int] = typer.Option(None, "--max-pages", min=1, help="Safety cap on pages scanned per job."),
-    delay: Optional[float] = typer.Option(None, "--delay", min=0.0, help="Override delay (seconds) between downloads."),
-    headed: Optional[bool] = typer.Option(None, "--headed/--headless", help="Override browser visibility for browser recipes."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Discover and show NEW vs SKIPPED items without downloading."),
-    include_completed: bool = typer.Option(False, "--include-completed", "--all", help="Also re-run completed jobs to fetch additional new items."),
-    verify_files: bool = typer.Option(False, "--verify-files", help="Re-download items whose local file was deleted from disk."),
-) -> None:
-    """Execute queued download jobs, skipping already-downloaded resources."""
-    paths, db = _workspace()
-    runner = JobRunner(paths, db)
-
-    if job_id is not None:
-        job = db.get_job(job_id)
-        if job is None:
-            console.print(f"[bold red]Job #{job_id} not found.[/bold red]")
-            raise typer.Exit(code=1)
-        jobs = [job]
-    else:
-        jobs = db.get_runnable_jobs(include_completed=include_completed)
-
-    if not jobs:
-        console.print("[yellow]No runnable jobs in the queue. Add URLs with `bulkdl add <url>` or pass `--include-completed`.[/yellow]")
-        return
-
-    headless_override = None if headed is None else (not headed)
-
-    summary_table = Table(title="Run Summary" + (" (DRY RUN)" if dry_run else ""))
-    summary_table.add_column("Job", justify="right")
-    summary_table.add_column("Recipe")
-    summary_table.add_column("Pages", justify="right")
-    summary_table.add_column("New", justify="right", style="green")
-    summary_table.add_column("Skipped", justify="right", style="yellow")
-    summary_table.add_column("Failed", justify="right", style="red")
-    summary_table.add_column("Status")
-
-    for job in jobs:
-        console.rule(f"[bold cyan]Job #{job.id}[/bold cyan] {job.url}")
-        try:
-            summary = runner.run_job(
-                job,
-                limit_override=limit,
-                max_pages=max_pages,
-                delay_override=delay,
-                headless_override=headless_override,
-                dry_run=dry_run,
-                verify_existing_files=verify_files,
-                on_log=lambda msg: console.print(f"  {msg}"),
-            )
-            res = summary.result
-            status_text = res.stopped_reason if not res.error else f"{res.stopped_reason}: {res.error}"
-            summary_table.add_row(
-                str(job.id),
-                summary.recipe_name,
-                str(res.pages_scanned),
-                str(res.downloaded),
-                str(res.skipped),
-                str(res.failed),
-                status_text,
-            )
-        except RecipeError as exc:
-            console.print(f"  [bold red]Recipe error:[/bold red] {exc}")
-            if not dry_run:
-                db.update_job(job.id, status="failed", last_error=str(exc))
-            summary_table.add_row(str(job.id), "-", "0", "0", "0", "0", f"error: {exc}")
-
-    console.print()
-    console.print(summary_table)
-
-
-@app.command()
-def download(
-    url: str = typer.Argument(..., help="URL path to download resources from."),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Max NEW resources to download (skips already-downloaded)."),
-    out: Optional[Path] = typer.Option(None, "--out", "-o", help="Output directory."),
-    recipe: str = typer.Option("auto", "--recipe", "-r", help="Recipe name or 'auto'."),
-    max_pages: Optional[int] = typer.Option(None, "--max-pages", min=1, help="Max pages to scan."),
-    delay: Optional[float] = typer.Option(None, "--delay", min=0.0, help="Delay in seconds between downloads."),
-    headed: Optional[bool] = typer.Option(None, "--headed/--headless", help="Override browser visibility."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Preview NEW vs SKIPPED items without downloading."),
-    verify_files: bool = typer.Option(False, "--verify-files", help="Re-download if the previously saved file is missing on disk."),
-) -> None:
-    """One-shot shortcut: queue a URL and immediately download up to N new resources."""
-    paths, db = _workspace()
-    job_out = _default_output_for_url(paths, url, out)
-    job, _ = db.add_job(
-        url=url,
-        output_dir=str(job_out),
-        limit_count=limit,
-        recipe_name=None if recipe == "auto" else recipe,
-    )
-    runner = JobRunner(paths, db)
-    headless_override = None if headed is None else (not headed)
-
-    console.rule(f"[bold cyan]Downloading[/bold cyan] {url}")
-    try:
-        summary = runner.run_job(
-            job,
-            limit_override=limit,
-            max_pages=max_pages,
-            delay_override=delay,
-            headless_override=headless_override,
-            dry_run=dry_run,
-            verify_existing_files=verify_files,
-            on_log=lambda msg: console.print(f"  {msg}"),
-        )
-    except RecipeError as exc:
-        console.print(f"[bold red]Recipe error:[/bold red] {exc}")
-        raise typer.Exit(code=1) from exc
-
-    res = summary.result
-    console.print(
-        Panel.fit(
-            f"Recipe: [bold]{summary.recipe_name}[/bold]\n"
-            f"Output: {job.output_dir}\n"
-            f"Pages scanned: {res.pages_scanned} | "
-            f"[green]New downloaded: {res.downloaded}[/green] | "
-            f"[yellow]Skipped (already downloaded): {res.skipped}[/yellow] | "
-            f"[red]Failed: {res.failed}[/red]\n"
-            f"Result: {res.stopped_reason}" + (f" ({res.error})" if res.error else ""),
-            title="Download Complete" if not dry_run else "Dry Run Complete",
-        )
-    )
-
-
-@queue_app.command("list")
-def queue_list(
-    status: Optional[str] = typer.Option(None, "--status", help="Filter by status (pending, running, partial, completed, failed)."),
-) -> None:
-    """Show all queued URL jobs."""
-    _, db = _workspace()
-    jobs = db.list_jobs(status=status)
-    if not jobs:
-        console.print("[yellow]Queue is empty.[/yellow]")
-        return
-
-    table = Table(title="Download Queue")
-    table.add_column("ID", justify="right", no_wrap=True)
+@app.command(rich_help_panel=PANEL_AI_RECIPES)
+def providers() -> None:
+    """List supported local AI CLI providers and whether they are installed on PATH."""
+    table = Table(title="AI CLI Providers")
+    table.add_column("Key", style="bold cyan", no_wrap=True)
+    table.add_column("Provider", no_wrap=True)
     table.add_column("Status", no_wrap=True)
-    table.add_column("Recipe", no_wrap=True)
-    table.add_column("Limit", justify="right", no_wrap=True)
-    table.add_column("New", justify="right", style="green", no_wrap=True)
-    table.add_column("Skipped", justify="right", style="yellow", no_wrap=True)
-    table.add_column("Failed", justify="right", style="red", no_wrap=True)
-    table.add_column("URL", overflow="fold")
-
-    for j in jobs:
+    table.add_column("Executable", overflow="fold")
+    for prov in detect_providers():
         table.add_row(
-            str(j.id),
-            j.status,
-            j.recipe_name or "auto",
-            str(j.limit_count) if j.limit_count is not None else "all",
-            str(j.downloaded_total),
-            str(j.skipped_total),
-            str(j.failed_total),
-            j.url,
+            prov.key,
+            prov.display_name,
+            "[green]installed[/green]" if prov.installed else "[dim]not found[/dim]",
+            prov.executable_path or "-",
         )
     console.print(table)
-
-
-@queue_app.command("remove")
-def queue_remove(job_id: int = typer.Argument(..., help="Job ID to remove from the queue.")) -> None:
-    """Remove a specific job from the queue (does not delete downloaded files or history)."""
-    _, db = _workspace()
-    if db.remove_job(job_id):
-        console.print(f"[green]Removed job #{job_id}.[/green]")
-    else:
-        console.print(f"[red]Job #{job_id} not found.[/red]")
-        raise typer.Exit(code=1)
-
-
-@queue_app.command("clear")
-def queue_clear(
-    status: Optional[str] = typer.Option(None, "--status", help="Only clear jobs with this status (e.g. completed)."),
-) -> None:
-    """Clear queued jobs (keeps download deduplication history intact)."""
-    _, db = _workspace()
-    removed = db.clear_jobs(status=status)
-    console.print(f"[green]Cleared {removed} job(s).[/green]")
-
-
-@queue_app.command("retry")
-def queue_retry(
-    include_completed: bool = typer.Option(False, "--include-completed", help="Also reset completed jobs back to pending."),
-) -> None:
-    """Reset failed/partial jobs back to pending so the next `bulkdl run` retries them."""
-    _, db = _workspace()
-    statuses = ("failed", "partial", "completed") if include_completed else ("failed", "partial")
-    count = db.reset_jobs(statuses=statuses)
-    console.print(f"[green]Reset {count} job(s) to pending.[/green]")
 
 
 @recipe_app.command("list")
 def recipe_list() -> None:
     """List all available JSON recipes and custom Python adapters."""
-    paths, _ = _workspace()
+    paths, _, _ = _workspace()
     recipes = load_all_recipes(paths.recipes_dir)
     adapters = load_all_adapters(paths.adapters_dir)
     if not recipes and not adapters:
@@ -506,7 +557,7 @@ def recipe_import(
     name: Optional[str] = typer.Option(None, "--name", help="Optional override for recipe filename."),
 ) -> None:
     """Validate and install a recipe JSON file into the workspace `recipes/` folder."""
-    paths, _ = _workspace()
+    paths, _, _ = _workspace()
     try:
         rec = load_recipe_file(path)
     except RecipeError as exc:
@@ -517,47 +568,57 @@ def recipe_import(
     console.print(f"[bold green]Installed recipe '{rec.name}' -> {saved}[/bold green]")
 
 
+@recipe_app.command("test")
+def recipe_test(url: str = typer.Argument(..., help="URL to check which recipe or Python adapter matches.")) -> None:
+    """Check which installed JSON recipe or Python adapter matches a URL."""
+    paths, db, _ = _workspace()
+    runner = JobRunner(paths, db)
+    try:
+        kind, handler = runner.resolve_handler(url)
+        console.print(f"[green]Matched ({kind}):[/green] [bold]{handler.name}[/bold] — {handler.description}")
+    except RecipeError as exc:
+        console.print(f"[yellow]{exc}[/yellow]")
+        raise typer.Exit(code=1) from exc
+
+
+@recipe_app.command("remove")
+def recipe_remove(name: str = typer.Argument(..., help="Name of the JSON recipe or Python adapter to delete.")) -> None:
+    """Delete a recipe (`recipes/<name>.json`) or custom Python adapter (`adapters/<name>.py`)."""
+    paths, _, _ = _workspace()
+    recipes = load_all_recipes(paths.recipes_dir)
+    adapters = load_all_adapters(paths.adapters_dir)
+    if name in adapters:
+        _, path = adapters[name]
+        path.unlink()
+        console.print(f"[green]Deleted Python adapter '{name}' ({path}).[/green]")
+        return
+    if name in recipes:
+        _, path = recipes[name]
+        path.unlink()
+        console.print(f"[green]Deleted recipe '{name}' ({path}).[/green]")
+        return
+    console.print(f"[red]No recipe or adapter named '{name}' found.[/red]")
+    raise typer.Exit(code=1)
+
+
 @recipe_app.command("schema")
 def recipe_schema() -> None:
-    """Print the Recipe JSON schema (useful for Codex Plus / Gemini Pro prompts)."""
+    """Print the Recipe JSON schema (useful for AI prompts)."""
     typer.echo(recipe_json_schema())
 
 
-@app.command()
-def status() -> None:
-    """Show overall workspace status, queue counters, and total downloaded storage."""
-    paths, db = _workspace()
-    stats = db.summary_stats()
-    recipes = load_all_recipes(paths.recipes_dir)
-    adapters = load_all_adapters(paths.adapters_dir)
-
-    console.print(
-        Panel.fit(
-            f"[bold]Downloads saved:[/bold] {stats['downloads_count']} files ({format_bytes(stats['downloads_bytes'])})\n"
-            f"[bold]Jobs:[/bold] {stats['jobs_total']} total "
-            f"([cyan]{stats['jobs_pending']} pending[/cyan], "
-            f"[yellow]{stats['jobs_partial']} partial[/yellow], "
-            f"[green]{stats['jobs_completed']} completed[/green], "
-            f"[red]{stats['jobs_failed']} failed[/red])\n"
-            f"[bold]Installed recipes:[/bold] {len(recipes)} ({', '.join(sorted(recipes)) or 'none'})\n"
-            f"[bold]Python adapters:[/bold] {len(adapters)} ({', '.join(sorted(adapters)) or 'none'})\n"
-            f"[bold]State DB:[/bold] {paths.db_path}",
-            title="bulkdl Status",
-        )
-    )
-
-
-@app.command()
+# =====================================================================
+# 4. Library & History
+# =====================================================================
+@app.command(rich_help_panel=PANEL_LIBRARY)
 def history(
     page: int = typer.Option(1, "--page", "-p", min=1, help="Page number to view."),
     page_size: int = typer.Option(20, "--page-size", "--limit", "-n", min=1, help="Number of downloads per page."),
-    recipe: Optional[str] = typer.Option(None, "--recipe", "-r", help="Filter history by recipe name."),
+    recipe: Optional[str] = typer.Option(None, "--recipe", "-r", help="Filter history by recipe/adapter name."),
     search: Optional[str] = typer.Option(None, "--search", "-s", help="Search by title, item ID, URL, or filename."),
 ) -> None:
     """Show paginated download history recorded in SQLite."""
-    import math
-
-    _, db = _workspace()
+    _, db, _ = _workspace()
     records, total = db.list_downloads_paginated(
         page=page,
         page_size=page_size,
@@ -571,24 +632,296 @@ def history(
     total_pages = max(1, math.ceil(total / page_size))
     table = Table(title=f"Downloads — Page {page}/{total_pages} ({total} total)")
     table.add_column("ID", justify="right", no_wrap=True)
-    table.add_column("Recipe", no_wrap=True)
+    table.add_column("Handler", no_wrap=True)
     table.add_column("Item ID", no_wrap=True)
     table.add_column("Title", overflow="fold")
     table.add_column("Size", justify="right", no_wrap=True)
+    table.add_column("Disk", justify="center", no_wrap=True)
     table.add_column("Downloaded At", no_wrap=True)
     table.add_column("File", overflow="fold")
 
     for rec in records:
+        exists = Path(rec.file_path).exists()
         table.add_row(
             str(rec.id),
             rec.recipe_name,
             rec.item_id[:20],
             rec.title[:36],
             format_bytes(rec.size_bytes),
+            "[green]✓[/green]" if exists else "[red]missing[/red]",
             rec.downloaded_at,
             Path(rec.file_path).name,
         )
     console.print(table)
+
+
+@app.command(rich_help_panel=PANEL_LIBRARY)
+def verify(
+    prune_missing: bool = typer.Option(False, "--prune-missing", help="Remove missing-file entries from SQLite so future runs re-download them."),
+) -> None:
+    """Check whether all recorded downloads still exist on disk."""
+    _, db, _ = _workspace()
+    present, missing = db.verify_downloaded_files()
+    console.print(
+        Panel.fit(
+            f"[green]Present on disk:[/green] {len(present)} file(s)\n"
+            f"[{'red' if missing else 'green'}]Missing from disk:[/{'red' if missing else 'green'}] {len(missing)} file(s)",
+            title="Download Disk Verification",
+        )
+    )
+    if missing:
+        table = Table(title="Missing Files")
+        table.add_column("ID", justify="right", no_wrap=True)
+        table.add_column("Handler", no_wrap=True)
+        table.add_column("Title", overflow="fold")
+        table.add_column("Expected Path", overflow="fold")
+        for rec in missing[:30]:
+            table.add_row(str(rec.id), rec.recipe_name, rec.title[:40], rec.file_path)
+        console.print(table)
+        if prune_missing:
+            deleted = db.delete_download_records([r.id for r in missing])
+            console.print(f"[green]Pruned {deleted} missing record(s) from SQLite so they can be re-downloaded.[/green]")
+        else:
+            console.print("[dim]Tip: run `bulkdl verify --prune-missing` to allow re-downloading deleted files.[/dim]")
+
+
+@app.command("open", rich_help_panel=PANEL_LIBRARY)
+def open_folder(
+    target: str = typer.Argument(
+        "downloads",
+        help="Folder to open in File Explorer: downloads, recipes, adapters, inspections, or workspace.",
+    ),
+) -> None:
+    """Open your downloads, recipes, adapters, inspections, or workspace folder in File Explorer."""
+    paths, _, settings = _workspace()
+    mapping = {
+        "downloads": resolve_downloads_root(paths.downloads_dir, settings),
+        "recipes": paths.recipes_dir,
+        "adapters": paths.adapters_dir,
+        "inspections": paths.inspections_dir,
+        "workspace": paths.root,
+    }
+    key = target.strip().lower()
+    if key not in mapping:
+        console.print(f"[red]Unknown folder '{target}'. Choose from: {', '.join(mapping)}[/red]")
+        raise typer.Exit(code=1)
+    folder = mapping[key]
+    _open_folder_in_os(folder)
+    console.print(f"[green]Opened {key}:[/green] {folder}")
+
+
+@app.command(rich_help_panel=PANEL_LIBRARY)
+def status() -> None:
+    """Show downloads destination, storage used, queue summary, recipes, and Python adapters."""
+    paths, db, settings = _workspace()
+    stats = db.summary_stats()
+    recipes = load_all_recipes(paths.recipes_dir)
+    adapters = load_all_adapters(paths.adapters_dir)
+    dl_root = resolve_downloads_root(paths.downloads_dir, settings)
+
+    console.print(
+        Panel.fit(
+            f"[bold]Downloads folder:[/bold]  [cyan]{dl_root}[/cyan]\n"
+            f"[bold]Downloads saved:[/bold]   {stats['downloads_count']} files ({format_bytes(stats['downloads_bytes'])})\n"
+            f"[bold]Queue:[/bold]             {stats['jobs_total']} total "
+            f"([cyan]{stats['jobs_pending']} pending[/cyan], "
+            f"[yellow]{stats['jobs_partial']} partial[/yellow], "
+            f"[green]{stats['jobs_completed']} completed[/green], "
+            f"[red]{stats['jobs_failed']} failed[/red])\n"
+            f"[bold]JSON recipes:[/bold]      {len(recipes)} ({', '.join(sorted(recipes)) or 'none'})\n"
+            f"[bold]Python adapters:[/bold]   {len(adapters)} ({', '.join(sorted(adapters)) or 'none'})\n"
+            f"[bold]Default AI CLI:[/bold]    {settings.default_provider}\n"
+            f"[bold]Workspace / DB:[/bold]    {paths.db_path}",
+            title="bulkdl Status",
+        )
+    )
+
+
+# =====================================================================
+# 5. Setup Data & Settings
+# =====================================================================
+@config_app.command("show")
+def config_show() -> None:
+    """Show current persistent settings and active downloads folder."""
+    paths, _, settings = _workspace()
+    dl_root = resolve_downloads_root(paths.downloads_dir, settings)
+    table = Table(title=f"Settings ({paths.state_dir / 'settings.json'})")
+    table.add_column("Setting", style="bold cyan", no_wrap=True)
+    table.add_column("Value", overflow="fold")
+    table.add_row("default_download_dir", f"{dl_root}" + (" (default)" if not settings.default_download_dir else " (custom)"))
+    table.add_row("default_limit", str(settings.default_limit) if settings.default_limit is not None else "all")
+    table.add_row("default_provider", settings.default_provider)
+    table.add_row("default_delay", str(settings.default_delay) if settings.default_delay is not None else "(recipe default)")
+    table.add_row("verify_files_by_default", str(settings.verify_files_by_default))
+    console.print(table)
+
+
+@config_app.command("set")
+def config_set(
+    download_dir: Optional[Path] = typer.Option(None, "--download-dir", "-d", help="Set default root folder where all new downloads go."),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", min=1, help="Set default NEW download limit."),
+    provider: Optional[str] = typer.Option(None, "--provider", "-p", help="Set default AI CLI provider (agy, codex, claude, gemini)."),
+    delay: Optional[float] = typer.Option(None, "--delay", min=0.0, help="Set default delay in seconds between downloads."),
+    verify_files: Optional[bool] = typer.Option(None, "--verify-files/--no-verify-files", help="Re-download deleted files by default."),
+) -> None:
+    """Update persistent bulkdl settings."""
+    paths, _, settings = _workspace()
+    if download_dir is not None:
+        resolved = download_dir.expanduser().resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        settings.default_download_dir = str(resolved)
+    if limit is not None:
+        settings.default_limit = limit
+    if provider is not None:
+        settings.default_provider = provider.strip().lower()
+    if delay is not None:
+        settings.default_delay = delay
+    if verify_files is not None:
+        settings.verify_files_by_default = verify_files
+
+    saved = save_settings(paths.state_dir, settings)
+    console.print(f"[green]Settings saved to {saved}[/green]")
+    config_show()
+
+
+@config_app.command("reset")
+def config_reset() -> None:
+    """Reset settings back to defaults."""
+    paths, _, _ = _workspace()
+    saved = save_settings(paths.state_dir, UserSettings())
+    console.print(f"[green]Settings reset to defaults ({saved}).[/green]")
+
+
+@data_app.command("export")
+def data_export(
+    out: Optional[Path] = typer.Argument(None, help="Output ZIP file path (defaults to ./bulkdl-setup-<timestamp>.zip)."),
+    include_history: bool = typer.Option(False, "--include-history", help="Also include the SQLite downloaded-items skip ledger."),
+) -> None:
+    """Export your setup (recipes, Python adapters, queued URLs, settings, optional history) to a portable ZIP."""
+    paths, db, _ = _workspace()
+    summary = export_setup_bundle(paths, db, out, include_history=include_history)
+    console.print(
+        Panel.fit(
+            f"[bold green]Setup exported![/bold green]\n"
+            f"Archive:          [cyan]{summary.archive_path}[/cyan]\n"
+            f"JSON recipes:     {summary.recipes_count}\n"
+            f"Python adapters:  {summary.adapters_count}\n"
+            f"Queued jobs:      {summary.jobs_count}\n"
+            f"Download history: {summary.downloads_count}" + (" (included)" if include_history else " (excluded; pass --include-history to include)"),
+            title="Export Setup Data",
+        )
+    )
+
+
+@data_app.command("import")
+def data_import(
+    bundle: Path = typer.Argument(..., help="Path to a bulkdl-setup-*.zip archive."),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Overwrite existing recipes, adapters, settings, or history records."),
+    skip_settings: bool = typer.Option(False, "--skip-settings", help="Do not import settings.json."),
+    skip_jobs: bool = typer.Option(False, "--skip-jobs", help="Do not import queued URLs."),
+    skip_history: bool = typer.Option(False, "--skip-history", help="Do not import download history even if present in the bundle."),
+) -> None:
+    """Import a portable bulkdl setup ZIP into the active workspace."""
+    paths, db, _ = _workspace()
+    try:
+        summary = import_setup_bundle(
+            paths,
+            db,
+            bundle,
+            overwrite=overwrite,
+            import_settings=not skip_settings,
+            import_jobs=not skip_jobs,
+            import_history=not skip_history,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Import failed:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        Panel.fit(
+            f"[bold green]Setup imported from {summary.archive_path.name}[/bold green]\n"
+            f"JSON recipes:     [green]{summary.recipes_imported} imported[/green], [yellow]{summary.recipes_skipped} skipped[/yellow]\n"
+            f"Python adapters:  [green]{summary.adapters_imported} imported[/green], [yellow]{summary.adapters_skipped} skipped[/yellow]\n"
+            f"Queued jobs:      [green]{summary.jobs_imported} imported[/green], [yellow]{summary.jobs_skipped} skipped[/yellow]\n"
+            f"Download history: [green]{summary.downloads_imported} imported[/green], [yellow]{summary.downloads_skipped} skipped[/yellow]\n"
+            f"Settings updated: {'yes' if summary.settings_imported else 'no'}",
+            title="Import Setup Data",
+        )
+    )
+    for warn in summary.warnings:
+        console.print(f"[yellow]Warning:[/yellow] {warn}")
+
+
+@app.command(rich_help_panel=PANEL_SETTINGS)
+def doctor() -> None:
+    """Run diagnostics on Python, Playwright Chromium, SQLite DB, recipes, adapters, and AI CLI providers."""
+    paths, db, settings = _workspace()
+    dl_root = resolve_downloads_root(paths.downloads_dir, settings)
+
+    table = Table(title="bulkdl Doctor")
+    table.add_column("Check", style="bold", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Details", overflow="fold")
+
+    table.add_row("Python", "[green]OK[/green]", sys.version.split()[0])
+    table.add_row("Workspace", "[green]OK[/green]", str(paths.root))
+    table.add_row("Downloads Folder", "[green]OK[/green]", str(dl_root))
+
+    stats = db.summary_stats()
+    table.add_row("SQLite State DB", "[green]OK[/green]", f"{paths.db_path} ({stats['downloads_count']} downloads, {stats['jobs_total']} jobs)")
+
+    try:
+        recipes = load_all_recipes(paths.recipes_dir)
+        table.add_row("JSON Recipes", "[green]OK[/green]", f"{len(recipes)} valid ({', '.join(sorted(recipes)) or 'none'})")
+    except Exception as exc:
+        table.add_row("JSON Recipes", "[red]ERROR[/red]", str(exc))
+
+    try:
+        adapters = load_all_adapters(paths.adapters_dir)
+        table.add_row("Python Adapters", "[green]OK[/green]", f"{len(adapters)} loaded ({', '.join(sorted(adapters)) or 'none'})")
+    except Exception as exc:
+        table.add_row("Python Adapters", "[red]ERROR[/red]", str(exc))
+
+    # Check Playwright Chromium binary without launching a browser window
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            exe = Path(p.chromium.executable_path)
+            if exe.exists():
+                table.add_row("Playwright Chromium", "[green]OK[/green]", str(exe))
+            else:
+                table.add_row("Playwright Chromium", "[yellow]MISSING[/yellow]", "Run `python -m playwright install chromium`")
+    except Exception as exc:
+        table.add_row("Playwright Chromium", "[yellow]CHECK FAILED[/yellow]", str(exc))
+
+    provs = detect_providers()
+    installed_provs = [p.key for p in provs if p.installed]
+    table.add_row(
+        "AI CLI Providers",
+        "[green]OK[/green]" if installed_provs else "[yellow]NONE[/yellow]",
+        ", ".join(installed_provs) if installed_provs else "No local AI CLI found on PATH",
+    )
+
+    console.print(table)
+
+
+@app.command(rich_help_panel=PANEL_SETTINGS)
+def init() -> None:
+    """Initialize workspace folders (.bulkdl/, recipes/, adapters/, downloads/, inspections/)."""
+    paths, _, settings = _workspace()
+    dl_root = resolve_downloads_root(paths.downloads_dir, settings)
+    console.print(
+        Panel.fit(
+            f"[bold green]Initialized bulkdl workspace[/bold green]\n"
+            f"Database:    {paths.db_path}\n"
+            f"Recipes:     {paths.recipes_dir}\n"
+            f"Adapters:    {paths.adapters_dir}\n"
+            f"Downloads:   {dl_root}\n"
+            f"Inspections: {paths.inspections_dir}",
+            title="bulkdl",
+        )
+    )
 
 
 def main() -> None:
