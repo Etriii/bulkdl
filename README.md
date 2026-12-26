@@ -123,7 +123,8 @@ Remove-Item -Recurse -Force "$HOME\bulkdl-workspace"
 ### 3. AI Setup & Recipes
 | Command | Description |
 | --- | --- |
-| `bulkdl setup <url> [--provider agy\|codex\|claude\|gemini]` | Launch a local AI CLI to inspect `<url>` and build a JSON recipe or Python/Playwright click-adapter |
+| `bulkdl check <url>` | Pre-flight heads-up: check in plain English if a URL supports automated downloading (warns about Turnstile, CAPTCHAs, login walls, or JS-only pages before you start) |
+| `bulkdl setup <url> [--provider agy\|codex\|claude\|gemini]` | Launch a local AI CLI to inspect `<url>` and build a JSON recipe or Python/Playwright click-adapter (runs pre-flight check first) |
 | `bulkdl inspect <url> [--http]` | Capture DOM + network + browser clicks into `prompt.md` + `bundle.md` |
 | `bulkdl providers` | List detected local AI CLI providers on `PATH` |
 | `bulkdl recipe list \| validate \| import \| test <url> \| remove \| schema` | Manage JSON recipes & custom Python adapters |

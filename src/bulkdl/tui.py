@@ -26,6 +26,7 @@ from bulkdl.db import StateDB
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
 from bulkdl.models import DownloadRecord, JobRecord, Recipe
 from bulkdl.portability import default_export_path, export_setup_bundle, import_setup_bundle
+from bulkdl.preflight import check_url_feasibility
 from bulkdl.providers import CliProvider, detect_providers, run_provider_setup
 from bulkdl.recipes import (
     RecipeError,
@@ -234,6 +235,7 @@ class InteractiveCLI:
                     Choice(f"📜  Browse all downloads — paginated ({stats['downloads_count']} files)", value="browse_downloads"),
                     Choice("🩺  Verify downloaded files on disk (find missing / pruned)", value="verify_files"),
                     Separator("── AI FLOW & RECIPES ──────────────────────────────────────"),
+                    Choice("🔎  Check if a URL can be bulk-downloaded (pre-flight heads-up)", value="check_url"),
                     Choice("🤖  Setup a URL with AI CLI (Antigravity / Codex / Claude)", value="ai_setup"),
                     Choice("🧠  Inspect a site's download flow (capture prompt.md)", value="inspect"),
                     Choice("🧩  Recipes & Adapters manager (view, import, clipboard)", value="recipes"),
@@ -260,6 +262,8 @@ class InteractiveCLI:
                 self.flow_browse_downloads()
             elif choice == "verify_files":
                 self.flow_verify_files()
+            elif choice == "check_url":
+                self.flow_check_url()
             elif choice == "ai_setup":
                 self.flow_ai_setup()
             elif choice == "inspect":
@@ -273,6 +277,57 @@ class InteractiveCLI:
             elif choice == "tools":
                 if self.flow_tools_menu():
                     return
+
+    def _run_preflight_gate(
+        self,
+        url: str,
+        *,
+        matched_name: Optional[str] = None,
+        matched_headers: Optional[dict[str, str]] = None,
+    ) -> bool:
+        """Check URL feasibility and warn the user in plain English before proceeding.
+
+        Returns True to continue, False if the user chooses to stop.
+        """
+        from bulkdl.cli import _render_preflight_panel
+
+        console.print("\n  [cyan]Checking if this URL supports automated downloading...[/cyan]")
+        report = check_url_feasibility(url, matched_handler=matched_name, extra_headers=matched_headers)
+        console.print()
+        console.print(_render_preflight_panel(report))
+        console.print()
+
+        if report.verdict == "ready":
+            return True
+        if report.verdict == "caution":
+            return _ask_confirm("Continue with this URL?", default=True)
+        return _ask_confirm(
+            "This site looks blocked or unreachable for automated downloading. Continue anyway?",
+            default=False,
+        )
+
+    def flow_check_url(self) -> None:
+        self.render_header("Pre-Flight URL Check")
+        url = _ask_text("Enter URL to check before setting up or downloading:", validate=_validate_url)
+        if not url:
+            return
+        url = url.strip()
+        matched_name: Optional[str] = None
+        matched_headers: Optional[dict[str, str]] = None
+        try:
+            _, matched = self.runner.resolve_handler(url)
+            matched_name = matched.name
+            matched_headers = getattr(matched, "headers", None)
+        except RecipeError:
+            matched_name = None
+
+        from bulkdl.cli import _render_preflight_panel
+
+        console.print(f"\n  [cyan]Checking[/cyan] {url}...")
+        report = check_url_feasibility(url, matched_handler=matched_name, extra_headers=matched_headers)
+        console.print()
+        console.print(_render_preflight_panel(report))
+        _pause()
 
     # ------------------------------------------------------------------
     # 1. Add New URL + Immediate Action Picker
@@ -288,14 +343,22 @@ class InteractiveCLI:
             recipes = load_all_recipes(self.paths.recipes_dir)
             adapters = load_all_adapters(self.paths.adapters_dir)
             matched_adapter = match_adapter_for_url(url, adapters)
+            matched_name: Optional[str] = None
+            matched_headers: Optional[dict[str, str]] = None
             if matched_adapter is not None:
+                matched_name = matched_adapter.name
                 auto_label = f"Auto-detect (matched Python adapter: {matched_adapter.name})"
             else:
                 try:
                     auto_recipe = match_recipe_for_url(url, recipes)
+                    matched_name = auto_recipe.name
+                    matched_headers = auto_recipe.headers
                     auto_label = f"Auto-detect (matched recipe: {auto_recipe.name} [{auto_recipe.mode}])"
                 except RecipeError:
                     auto_label = "Auto-detect (no dedicated recipe yet)"
+
+            if not self._run_preflight_gate(url, matched_name=matched_name, matched_headers=matched_headers):
+                return
 
             recipe_choices = [
                 Choice("🤖 Let an AI CLI set up / program the downloader (Antigravity / Codex / Claude)", value="__ai_setup__"),
@@ -917,6 +980,16 @@ class InteractiveCLI:
         if not url:
             return
         url = url.strip()
+        matched_name: Optional[str] = None
+        matched_headers: Optional[dict[str, str]] = None
+        try:
+            _, matched = self.runner.resolve_handler(url)
+            matched_name = matched.name
+            matched_headers = getattr(matched, "headers", None)
+        except RecipeError:
+            matched_name = None
+        if not self._run_preflight_gate(url, matched_name=matched_name, matched_headers=matched_headers):
+            return
         built_name = self._run_ai_provider_setup_for_url(url)
         if _ask_confirm("Add this URL to your queue now?", default=True):
             settings = load_settings(self.paths.state_dir)

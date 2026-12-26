@@ -20,6 +20,7 @@ from bulkdl.config import WorkspacePaths, get_workspace_paths
 from bulkdl.db import StateDB
 from bulkdl.inspector import inspect_browser, inspect_http, save_inspection_artifacts
 from bulkdl.portability import export_setup_bundle, import_setup_bundle
+from bulkdl.preflight import PreflightReport, check_url_feasibility
 from bulkdl.providers import detect_providers, get_provider, run_provider_setup
 from bulkdl.recipes import (
     RecipeError,
@@ -404,9 +405,56 @@ def queue_retry(
     console.print(f"[green]Reset {count} job(s) to pending.[/green]")
 
 
+def _render_preflight_panel(report: PreflightReport) -> Panel:
+    style_map = {
+        "ready": ("green", "✓ READY"),
+        "caution": ("yellow", "⚠ HEADS UP"),
+        "likely_blocked": ("red", "✖ LIKELY BLOCKED"),
+        "unreachable": ("red", "✖ UNREACHABLE"),
+    }
+    border_style, badge = style_map[report.verdict]
+    lines = [
+        f"[bold {border_style}]{badge} — {report.headline}[/bold {border_style}]",
+        f"[dim]{report.url}[/dim]",
+        "",
+        f"[bold]What this means:[/bold] {report.explanation}",
+        f"[bold]Next step:[/bold]       {report.recommendation}",
+    ]
+    if report.signals:
+        lines.append("")
+        lines.append("[bold]Details checked:[/bold]")
+        for sig in report.signals[:6]:
+            lines.append(f"  • {sig}")
+    return Panel.fit("\n".join(lines), title="URL Feasibility Check", border_style=border_style)
+
+
 # =====================================================================
 # 3. AI Setup & Recipes
 # =====================================================================
+@app.command(rich_help_panel=PANEL_AI_RECIPES)
+def check(
+    url: str = typer.Argument(..., help="Target URL to check before setting up or downloading."),
+    timeout: float = typer.Option(10.0, "--timeout", min=1.0, help="HTTP probe timeout in seconds."),
+) -> None:
+    """Check in plain English whether a URL can be bulk-downloaded before you spend time setting it up."""
+    paths, db, _ = _workspace()
+    runner = JobRunner(paths, db)
+    matched_name: Optional[str] = None
+    matched_headers: Optional[dict[str, str]] = None
+    try:
+        _, matched = runner.resolve_handler(url)
+        matched_name = matched.name
+        matched_headers = getattr(matched, "headers", None)
+    except RecipeError:
+        matched_name = None
+
+    console.print(f"[cyan]Checking[/cyan] {url}...")
+    report = check_url_feasibility(url, matched_handler=matched_name, extra_headers=matched_headers, timeout=timeout)
+    console.print(_render_preflight_panel(report))
+    if report.verdict in ("likely_blocked", "unreachable"):
+        raise typer.Exit(code=2)
+
+
 @app.command(rich_help_panel=PANEL_AI_RECIPES)
 def setup(
     url: str = typer.Argument(..., help="Target URL path for an AI CLI provider to research & build a downloader for."),
@@ -414,9 +462,27 @@ def setup(
     capture: bool = typer.Option(True, "--capture/--no-capture", help="Pre-capture live DOM/network flow with Playwright before launching the AI CLI."),
     http_capture: bool = typer.Option(False, "--http-capture", help="Use fast HTTP capture instead of browser capture."),
     auto: bool = typer.Option(False, "--auto", help="Run provider non-interactively instead of an interactive session."),
+    preflight: bool = typer.Option(True, "--check/--no-check", help="Run a quick feasibility heads-up check before launching AI setup."),
 ) -> None:
     """Ask a local AI CLI (Antigravity / Codex / Claude / Gemini) to inspect a URL and build a recipe or Python click-adapter."""
-    paths, _, settings = _workspace()
+    paths, db, settings = _workspace()
+    if preflight:
+        runner = JobRunner(paths, db)
+        matched_name: Optional[str] = None
+        matched_headers: Optional[dict[str, str]] = None
+        try:
+            _, matched = runner.resolve_handler(url)
+            matched_name = matched.name
+            matched_headers = getattr(matched, "headers", None)
+        except RecipeError:
+            matched_name = None
+        report = check_url_feasibility(url, matched_handler=matched_name, extra_headers=matched_headers)
+        console.print(_render_preflight_panel(report))
+        if report.verdict in ("likely_blocked", "unreachable") and not auto and sys.stdin.isatty():
+            if not typer.confirm("This URL may not support automated bulk downloading. Continue anyway?", default=False):
+                console.print("[yellow]Setup cancelled.[/yellow]")
+                return
+
     chosen_key = provider or settings.default_provider
     prov = get_provider(chosen_key)
     if prov is None or not prov.installed:
